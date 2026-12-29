@@ -10,7 +10,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app import ingest  # noqa: E402
+from app import baseline, ingest  # noqa: E402
+from app.metrics import rep_metrics  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -46,10 +47,15 @@ def main(argv=None) -> int:
 
 def record(args, sequence, reps) -> None:
     key = f"{args.source}|{args.start}|{args.end}|{args.hand}"
-    rows = [{"source_key": key, "source": args.source, "rep": r.number, "label": args.label,
-             "angle": args.angle, "hand": args.hand, "t_release": r.t_release} for r in reps]
+    measured = [rep_metrics(sequence, rep, args.hand) for rep in reps]
+    rows = [{"source_key": key, "source": args.source, "rep": rep.number, "label": args.label,
+             "angle": args.angle, "hand": args.hand, "metrics": m} for rep, m in zip(reps, measured)]
     ingest.save_rows(rows, key)
     print(f"Saved {len(rows)} {args.label} row(s) to {ingest.DATASET}")
+    if args.label == "benchmark":
+        standards = baseline.load()
+        baseline.save(baseline.add_benchmark(standards, args.angle, key, measured))
+        print(f"Updated {args.angle} windows in {baseline.BASELINE_PATH}")
 
 
 if __name__ == "__main__":
