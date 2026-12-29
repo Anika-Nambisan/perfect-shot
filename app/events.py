@@ -8,6 +8,7 @@ from .pose import PoseSequence, smooth
 
 COOLDOWN_S = 2.5
 DIP_LOOKBACK_S = 1.5
+MIN_DRIVE_S = 0.15          # the dip is at least this long before release
 RELEASE_SEARCH_S = 1.5
 MIN_EXTENSION_SPEED = 90.0  # deg/s; slower arm raises are not shots
 MIN_RELEASE_ELBOW = 130.0   # deg; the arm must actually extend
@@ -99,10 +100,12 @@ def detect_reps(seq: PoseSequence, hand: str = "right") -> tuple[list[Rep], list
         if elbow[release] < MIN_RELEASE_ELBOW:
             continue
 
-        window = np.flatnonzero((t >= max(t[release] - DIP_LOOKBACK_S, last_release)) & (t <= t[release]) & seq.valid)
+        # Stop short of the release: knees can bend again in the air, which is not a dip.
+        window = np.flatnonzero((t >= max(t[release] - DIP_LOOKBACK_S, last_release))
+                                & (t <= t[release] - MIN_DRIVE_S) & seq.valid)
         last_release = t[release]
         # Last frame near the minimum = the moment the legs start driving up.
-        dip = int(window[np.flatnonzero(knee[window] <= knee[window].min() + 2.0)[-1]])
+        dip = int(window[np.flatnonzero(knee[window] <= knee[window].min() + 2.0)[-1]]) if len(window) else 0
         if dip == 0:
             rejected.append(Rejected(float(t[release]), "Clip starts mid-shot; begin a second earlier"))
             continue
