@@ -1,0 +1,15 @@
+@import "tailwindcss";
+@source "./index.html";
+@source "./app.js";
+
+@layer components {
+  .card { @apply rounded-2xl border border-neutral-700 bg-neutral-900 p-4; }
+  .label { @apply text-xs font-bold tracking-widest text-neutral-300 uppercase; }
+  .field { @apply w-full min-w-0 rounded-xl border border-neutral-600 bg-black px-3 py-2 text-base text-white; }
+  .primary { @apply rounded-xl bg-orange-500 py-4 text-lg font-black text-black active:bg-orange-400 disabled:opacity-40; }
+  .stat { @apply text-5xl font-black tabular-nums; }
+  .seg { @apply flex gap-1 rounded-xl bg-neutral-800 p-1; }
+  .seg button { @apply min-h-11 min-w-16 rounded-lg px-3 text-sm font-bold text-neutral-300; }
+  .seg button[aria-pressed="true"] { @apply bg-white text-black; }
+  .seg-wide button { @apply flex-1; }
+}

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <title>The Perfect Shot</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body class="min-h-screen bg-black text-white antialiased">
+<main class="mx-auto flex max-w-md flex-col gap-5 px-4 pt-6 pb-16">
+  <header>
+    <h1 class="text-3xl font-black tracking-tight">THE <span class="text-orange-500">PERFECT</span> SHOT</h1>
+    <p class="text-sm text-neutral-300">Shooting-form check from a phone on the ground.</p>
+  </header>
+
+  <section id="setup" class="card">
+    <h2 class="label">Quick setup</h2>
+    <div class="grid grid-cols-[1fr_auto] items-center gap-3">
+      <span>Shooting hand</span><div class="seg" data-setting="hand"><button data-value="left">Left</button><button data-value="right">Right</button></div>
+      <span>Camera angle</span><div class="seg" data-setting="angle"><button data-value="front">Front</button><button data-value="45">45°</button></div>
+      <span>Audio coach</span><div class="seg" data-setting="audio"><button data-value="on">On</button><button data-value="off">Off</button></div>
+    </div>
+  </section>
+
+  <div class="seg seg-wide" data-setting="mode">
+    <button data-value="slump">Slump-Buster</button><button data-value="reps">Rep-Counter</button>
+  </div>
+
+  <form id="form" class="card flex flex-col gap-3">
+    <p id="hint" class="text-sm text-neutral-300"></p>
+    <div id="goal" class="flex flex-col gap-2">
+      <h2 class="label">Target reps</h2>
+      <div class="seg seg-wide" data-setting="target"><button type="button" data-value="10">10</button><button type="button" data-value="25">25</button><button type="button" data-value="50">50</button><button type="button" data-value="0">Open</button></div>
+    </div>
+    <label class="label" for="file">Video from your phone</label>
+    <input id="file" name="file" type="file" accept="video/*" class="field file:mr-3 file:rounded-lg file:border-0 file:bg-white file:px-3 file:py-1 file:font-bold file:text-black">
+    <div id="youtube" class="flex flex-col gap-2">
+      <label class="label" for="url">Or a YouTube link</label>
+      <input id="url" name="youtube_url" type="url" inputmode="url" placeholder="https://youtu.be/…" class="field">
+    </div>
+    <div class="grid grid-cols-3 gap-2">
+      <label class="text-xs text-neutral-300">Start<input name="start" placeholder="0:00" class="field mt-1"></label>
+      <label class="text-xs text-neutral-300">End<input name="end" placeholder="0:30" class="field mt-1"></label>
+      <label class="text-xs text-neutral-300">Slow-mo<select name="slowmo" class="field mt-1"><option value="1">None</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></label>
+    </div>
+    <button id="go" class="primary">Analyze</button>
+    <p id="status" role="status" class="text-center text-sm font-semibold text-orange-400"></p>
+  </form>
+
+  <section id="results" class="hidden flex-col gap-4">
+    <p id="message" class="card hidden border-orange-500 font-semibold"></p>
+    <div id="scoreboard" class="card grid grid-cols-2 text-center">
+      <div><div id="make" class="stat text-orange-500"></div><div class="label">Make probability</div></div>
+      <div><div id="similarity" class="stat"></div><div class="label">Baseline similarity</div></div>
+    </div>
+    <div id="counter" class="card hidden text-center"><div id="count" class="stat text-7xl"></div><div id="goaltext" class="label"></div></div>
+    <video id="video" class="w-full rounded-2xl border border-neutral-700" controls muted playsinline preload="auto"></video>
+    <button id="play" class="primary"></button>
+    <div id="fix" class="card border-orange-500"><h2 class="label" id="fixlabel"></h2><p id="fixtext" class="text-xl font-bold"></p></div>
+    <div id="metrics" class="card flex flex-col gap-3"></div>
+    <div id="replist" class="card hidden flex-col gap-2"></div>
+    <ul id="rejected" class="text-sm text-neutral-400"></ul>
+    <p id="disclaimer" class="text-xs text-neutral-400"></p>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
