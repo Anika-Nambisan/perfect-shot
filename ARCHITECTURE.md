@@ -169,6 +169,23 @@ recipe, since the final model is trained on every clip. Because a label covers a
 or all misses can let the model learn the camera setup instead of the shot; mixed clips split into separate time
 ranges are safer.
 
+### Elite shooter data
+`config/elite_shooters.json` lists 8 NBA and 8 WNBA shooters with their shooting hand and the YouTube searches to run.
+`scripts/harvest_training_data.py` searches (titles only), previews and records clips; the `data-curator` agent
+(`.claude/agents/data-curator.md`) drives it and asks before downloading anything.
+
+Every stored shot is tagged with `player`, `league` (`NBA`, `WNBA` or `user`) and `outcome` (`make`, `miss` or
+`benchmark`). Benchmark shots are elite form with no outcome: they move the target windows and never train the network.
+
+**Balance.** The harvester alternates leagues and will not let one lead by more than 5 shots. When both leagues have
+benchmarks, each gets the same total say in the windows however many reps it has; in fine-tuning the smaller league is
+weighted up, by at most 3x.
+
+**Generalising across bodies.** `models/eval_report.json` has a `groups` section: per league, the shot counts,
+accuracy, ROC-AUC and Brier on held-out clips (only from 20 labelled shots), and the average, spread and in-window share
+of elbow angle, knee bend, release height and timing. Those four do not depend on body size in principle; whether they
+match across leagues can only be judged once enough real shots are in.
+
 ### Choosing the #1 fix
 **Integrated gradients:** walk in small steps from an ideal simulated rep to yours, and add up how much each input
 pushed the output along the way, both summary numbers and sequence channels. Among measurements *outside* their

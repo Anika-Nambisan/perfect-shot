@@ -1,0 +1,104 @@
+{
+  "queries": [
+    "\"{name}\" solo shooting workout",
+    "\"{name}\" pregame shooting routine",
+    "\"{name}\" shooting form slow motion"
+  ],
+  "reject_title_words": [
+    "highlight",
+    "highlights",
+    "full game",
+    "game",
+    "vs",
+    "vs.",
+    "mix",
+    "compilation",
+    "top 10",
+    "career",
+    "2k",
+    "reaction",
+    "interview"
+  ],
+  "players": [
+    {
+      "name": "Stephen Curry",
+      "league": "NBA",
+      "hand": "right"
+    },
+    {
+      "name": "Klay Thompson",
+      "league": "NBA",
+      "hand": "right"
+    },
+    {
+      "name": "Ray Allen",
+      "league": "NBA",
+      "hand": "right"
+    },
+    {
+      "name": "Reggie Miller",
+      "league": "NBA",
+      "hand": "right"
+    },
+    {
+      "name": "Kyle Korver",
+      "league": "NBA",
+      "hand": "right"
+    },
+    {
+      "name": "Damian Lillard",
+      "league": "NBA",
+      "hand": "right"
+    },
+    {
+      "name": "Kevin Durant",
+      "league": "NBA",
+      "hand": "right"
+    },
+    {
+      "name": "Steve Nash",
+      "league": "NBA",
+      "hand": "right"
+    },
+    {
+      "name": "Sabrina Ionescu",
+      "league": "WNBA",
+      "hand": "right"
+    },
+    {
+      "name": "Caitlin Clark",
+      "league": "WNBA",
+      "hand": "right"
+    },
+    {
+      "name": "Diana Taurasi",
+      "league": "WNBA",
+      "hand": "right"
+    },
+    {
+      "name": "Elena Delle Donne",
+      "league": "WNBA",
+      "hand": "right"
+    },
+    {
+      "name": "Sue Bird",
+      "league": "WNBA",
+      "hand": "right"
+    },
+    {
+      "name": "Maya Moore",
+      "league": "WNBA",
+      "hand": "right"
+    },
+    {
+      "name": "Kelsey Plum",
+      "league": "WNBA",
+      "hand": "left"
+    },
+    {
+      "name": "Breanna Stewart",
+      "league": "WNBA",
+      "hand": "left"
+    }
+  ]
+}

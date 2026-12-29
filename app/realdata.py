@@ -1,4 +1,7 @@
-"""Real labelled shots on disk, one file per source clip, used to fine-tune the model."""
+"""Real shots on disk, one file per source clip.
+
+Make and miss shots fine-tune the model. Benchmark shots (elite form, no outcome) have made = -1.
+"""
 import hashlib
 from pathlib import Path
 
@@ -8,7 +11,8 @@ from .baseline import ANGLES
 from .metrics import FEATURE_KEYS
 
 REAL_DIR = Path(__file__).resolve().parent.parent / "data" / "real_shots"
-RESULTS = ("make", "miss")
+RESULTS = ("make", "miss", "benchmark")
+LEAGUES = ("NBA", "WNBA", "user")
 
 
 def _path(source_key: str, folder: Path) -> Path:
@@ -20,10 +24,12 @@ def remove(source_key: str, folder: Path = REAL_DIR) -> None:
 
 
 def save(source_key: str, labels: list[str], angle: str, shots: list[tuple[dict, np.ndarray]],
-         folder: Path = REAL_DIR) -> Path:
+         folder: Path = REAL_DIR, player: str = "user", league: str = "user") -> Path:
     """shots: (features, sequence) per rep. Saving the same source again replaces it."""
     if len(labels) != len(shots) or not shots or set(labels) - set(RESULTS):
-        raise ValueError("Each shot needs a 'make' or 'miss' label")
+        raise ValueError("Each shot needs a 'make', 'miss' or 'benchmark' label")
+    if league not in LEAGUES:
+        raise ValueError(f"League must be one of {LEAGUES}")
     folder.mkdir(parents=True, exist_ok=True)
     path = _path(source_key, folder)
     temp = path.with_suffix(".tmp.npz")
@@ -32,7 +38,10 @@ def save(source_key: str, labels: list[str], angle: str, shots: list[tuple[dict,
         features=np.array([[f[k] for k in FEATURE_KEYS] for f, _ in shots], np.float32),
         sequences=np.stack([s for _, s in shots]).astype(np.float32),
         angles=np.full(len(shots), ANGLES.index(angle)),
-        made=np.array([label == "make" for label in labels], np.float32),
+        made=np.array([{"make": 1, "miss": 0, "benchmark": -1}[label] for label in labels], np.float32),
+        players=np.full(len(shots), player),
+        leagues=np.full(len(shots), league),
+        outcomes=np.array(labels),
     )
     temp.replace(path)
     return path
@@ -45,6 +54,10 @@ def load(folder: Path = REAL_DIR) -> dict | None:
     for number, path in enumerate(files):
         with np.load(path) as saved:
             part = dict(saved)
+        if "leagues" not in part:  # saved before shots were tagged
+            count = len(part["made"])
+            part.update(players=np.full(count, "user"), leagues=np.full(count, "user"),
+                        outcomes=np.where(part["made"] == 1, "make", "miss"))
         part["source"] = np.full(len(part["made"]), number)
         parts.append(part)
     if not parts:

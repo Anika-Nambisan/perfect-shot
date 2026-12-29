@@ -23,6 +23,9 @@ TAB_SIZE = len(FEATURE_KEYS) + len(ANGLES)
 SWAY = FEATURE_KEYS.index("sway")
 REAL_WEIGHT = 3.0       # on top of the small learning rate, during fine-tuning
 MIN_REAL_EVAL = 50      # fewer real shots than this cannot support a score
+MIN_GROUP_EVAL = 20     # and fewer than this cannot support a per-league score
+MAX_LEAGUE_BOOST = 3.0  # so a handful of shots from one league cannot dominate
+RATIO_KEYS = ("elbow_release", "knee_dip", "release_height", "dip_to_release")  # independent of body size
 
 
 class ShotNet(nn.Module):
@@ -158,8 +161,12 @@ def fine_tune(members, stats, real: dict, replay: dict, epochs: int = 20, seed: 
     """Nudge copies of the members towards real outcomes, mixed with synthetic reps so they keep the basics."""
     rng = np.random.default_rng(seed)
     count = min(len(replay["made"]), max(4 * len(real["made"]), 512))
-    data = _join(real, _take(replay, rng.choice(len(replay["made"]), count, replace=False)))
+    real_inputs = {k: real[k] for k in replay if k in real}  # drop the tags the simulator has no use for
+    data = _join(real_inputs, _take(replay, rng.choice(len(replay["made"]), count, replace=False)))
     visibility = real["features"][:, FEATURE_KEYS.index("visibility")]
+    if "leagues" in real:
+        balance = baselines.league_weights(list(real["leagues"]))
+        visibility = visibility * np.clip(balance, 1 / MAX_LEAGUE_BOOST, MAX_LEAGUE_BOOST)
     weights = torch.from_numpy(np.concatenate([REAL_WEIGHT * visibility, np.ones(count)]).astype(np.float32))
     tab, seq = _tensors(data, stats)
     y = torch.from_numpy(data["made"])
@@ -167,13 +174,16 @@ def fine_tune(members, stats, real: dict, replay: dict, epochs: int = 20, seed: 
             for i, m in enumerate(members)]
 
 
-def _evaluate_real(members, stats, temperature, real: dict | None, replay: dict) -> dict:
-    """Cross-validation that never tests on a clip it trained on."""
+def _evaluate_real(members, stats, temperature, real: dict | None, replay: dict):
+    """Cross-validation that never tests on a clip it trained on.
+
+    Returns (report, held-out predictions or None).
+    """
     n = 0 if real is None else len(real["made"])
     sources = 0 if real is None else len(np.unique(real["source"]))
     if n < MIN_REAL_EVAL or sources < 2 or len(np.unique(real["made"])) < 2:
         return {"status": f"not enough real data: need {MIN_REAL_EVAL}+ shots from 2+ clips with makes and misses",
-                "shots": n, "clips": sources}
+                "shots": n, "clips": sources}, None
     folds = min(5, sources)
     fold_of = real["source"] % folds
     predicted = np.zeros(n)
@@ -181,7 +191,39 @@ def _evaluate_real(members, stats, temperature, real: dict | None, replay: dict)
         tuned = fine_tune(members, stats, _take(real, fold_of != fold), replay, seed=fold)
         model = Ensemble(tuned, stats, temperature, {}, {})
         predicted[fold_of == fold] = model.predict_batch(_take(real, fold_of == fold))[0]
-    return {"status": f"{folds}-fold, grouped by clip", "clips": sources, **evaluate.report(real["made"], predicted)}
+    report = {"status": f"{folds}-fold, grouped by clip", "clips": sources, **evaluate.report(real["made"], predicted)}
+    return report, predicted
+
+
+def group_report(shots: dict | None, predicted: np.ndarray | None, standards: dict) -> dict:
+    """Per league: shot counts, held-out scores, and how the body-normalised ratios compare."""
+    groups = {}
+    for league in realdata.LEAGUES:
+        mine = np.zeros(0, int) if shots is None else np.flatnonzero(shots["leagues"] == league)
+        entry = {"shots": len(mine)}
+        for outcome in realdata.RESULTS:
+            entry[outcome] = int((shots["outcomes"][mine] == outcome).sum()) if len(mine) else 0
+        entry["players"] = sorted(set(shots["players"][mine].tolist())) if len(mine) else []
+        labelled = np.zeros(0, int) if shots is None else np.flatnonzero(shots["made"] >= 0)
+        where = np.flatnonzero(shots["leagues"][labelled] == league) if len(labelled) else labelled
+        scores = dict.fromkeys(("accuracy", "roc_auc", "brier"))
+        if predicted is not None and len(where) >= MIN_GROUP_EVAL:
+            made = shots["made"][labelled[where]]
+            result = evaluate.report(made, predicted[where])
+            scores = {key: result[key] for key in scores}
+            entry["validation"] = "held-out clips"
+        else:
+            entry["validation"] = f"not enough labelled shots ({len(where)}; need {MIN_GROUP_EVAL}+)"
+        entry.update(scores)
+        entry["ratios"] = {}
+        for key in RATIO_KEYS if len(mine) else ():
+            values = shots["features"][mine, FEATURE_KEYS.index(key)]
+            windows = [standards["windows"][ANGLES[a]][key] for a in shots["angles"][mine]]
+            inside = [low <= v <= high for v, (low, high) in zip(values, windows)]
+            entry["ratios"][key] = {"mean": round(float(values.mean()), 3), "std": round(float(values.std()), 3),
+                                    "in_window": round(float(np.mean(inside)), 3)}
+        groups[league] = entry
+    return groups
 
 
 def _temperature(logits: torch.Tensor, y: torch.Tensor) -> float:
@@ -198,6 +240,10 @@ def train(baseline=None, real: dict | None = None, use_real: bool = True, sample
     baseline = baseline or baselines.load()
     if real is None and use_real:
         real = realdata.load()
+    shots = real  # everything, including benchmark shots that have no outcome
+    if shots is not None:
+        labelled = shots["made"] >= 0
+        real = _take(shots, labelled) if labelled.any() else None
     data = synthetic.load_or_generate(baseline, samples, seed, cache_dir)
     cut_train, cut_val = int(0.7 * samples), int(0.85 * samples)
     train_set = _take(data, slice(0, cut_train))
@@ -236,7 +282,8 @@ def train(baseline=None, real: dict | None = None, use_real: bool = True, sample
         results["simulator_ceiling"] = evaluate.report(test_set["made"], test_set["probability"])
         results["always_miss_accuracy"] = round(float(1 - test_set["made"].mean()), 4)
 
-    report["real"] = _evaluate_real(members, stats, temperature, real, train_set)
+    report["real"], predicted = _evaluate_real(members, stats, temperature, real, train_set)
+    report["groups"] = group_report(shots, predicted, baseline)
     if real is not None:
         ensemble = Ensemble(fine_tune(members, stats, real, train_set), stats, temperature, references, {})
     makes = 0 if real is None else int(real["made"].sum())

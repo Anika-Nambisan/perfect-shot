@@ -55,6 +55,16 @@ def similarity(comparison: dict) -> float:
     return round(float(np.mean([row["score"] for row in comparison.values()])), 1)
 
 
+def league_weights(leagues: list) -> np.ndarray:
+    """Give NBA and WNBA the same total say, however many reps each has. Others count once."""
+    weights = np.ones(len(leagues))
+    present = {name: leagues.count(name) for name in ("NBA", "WNBA") if name in leagues}
+    if len(present) == 2:
+        for name, count in present.items():
+            weights[[x == name for x in leagues]] = sum(present.values()) / (2 * count)
+    return weights
+
+
 def add_benchmark(baseline: dict, angle: str, source_key: str, reps: list[dict]) -> dict:
     """Store benchmark reps (replacing the same source) and recompute that angle's windows."""
     baseline["benchmarks"][angle][source_key] = reps
@@ -63,7 +73,10 @@ def add_benchmark(baseline: dict, angle: str, source_key: str, reps: list[dict])
         base = np.array(baseline["base_windows"][angle][key], float)
         window = base
         if samples:
-            observed = np.percentile([m[key] for m in samples], [10, 90])
+            values = [m[key] for m in samples]
+            weights = league_weights([m.get("league") for m in samples])
+            observed = (np.percentile(values, [10, 90]) if np.ptp(weights) == 0 else
+                        np.percentile(values, [10, 90], weights=weights, method="inverted_cdf"))
             half = max((observed[1] - observed[0]) / 2, baseline["metrics"][key]["tolerance"] / 2)
             observed = observed.mean() + np.array([-half, half])
             weight = len(samples) / (len(samples) + PRIOR_STRENGTH)

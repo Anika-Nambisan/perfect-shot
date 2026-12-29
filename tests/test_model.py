@@ -102,7 +102,7 @@ def test_real_shots_are_stored_per_source(tmp_path):
     realdata.remove("b", tmp_path)
     assert len(realdata.load(tmp_path)["made"]) == 1
     with pytest.raises(ValueError):
-        realdata.save("c", ["benchmark"], "45", [one], tmp_path)
+        realdata.save("c", ["airball"], "45", [one], tmp_path)
 
 
 def test_real_shots_fine_tune_the_ensemble(tmp_path):
