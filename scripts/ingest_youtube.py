@@ -56,6 +56,9 @@ def record(args, sequence, reps) -> None:
         standards = baseline.load()
         baseline.save(baseline.add_benchmark(standards, args.angle, key, measured))
         print(f"Updated {args.angle} windows in {baseline.BASELINE_PATH}")
+    from app import model  # imported late: PyTorch is slow to load
+
+    print(f"Retrained model: {model.train().info}")
 
 
 if __name__ == "__main__":
