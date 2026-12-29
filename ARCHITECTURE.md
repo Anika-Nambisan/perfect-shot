@@ -177,6 +177,15 @@ ranges are safer.
 Every stored shot is tagged with `player`, `league` (`NBA`, `WNBA` or `user`) and `outcome` (`make`, `miss` or
 `benchmark`). Benchmark shots are elite form with no outcome: they move the target windows and never train the network.
 
+**Quality gates** (`scripts/harvest_training_data.py`): joint visibility of at least 0.75, standing height (estimated from nose to ankle) of at
+least 30% of the frame, and a still camera, judged by following background features around each shot (a plain
+background cannot be confirmed and is rejected). Clips with an unsure outcome are discarded. The `/harvest-shots`
+skill runs the whole flow in a separate context and stops for approval before any download.
+
+**Retraining gate.** A new model replaces the old only if its Brier score on the simulated test shots is no worse (within
+0.005), and, once 50 real shots exist, fine-tuning does not hurt on held-out real clips. Until then real shots are
+checked only indirectly.
+
 **Balance.** The harvester alternates leagues and will not let one lead by more than 5 shots. When both leagues have
 benchmarks, each gets the same total say in the windows however many reps it has; in fine-tuning the smaller league is
 weighted up, by at most 3x.

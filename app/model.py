@@ -25,6 +25,7 @@ REAL_WEIGHT = 3.0       # on top of the small learning rate, during fine-tuning
 MIN_REAL_EVAL = 50      # fewer real shots than this cannot support a score
 MIN_GROUP_EVAL = 20     # and fewer than this cannot support a per-league score
 MAX_LEAGUE_BOOST = 3.0  # so a handful of shots from one league cannot dominate
+BRIER_TOLERANCE = 0.005 # training noise allowed before a new model counts as worse
 RATIO_KEYS = ("elbow_release", "knee_dip", "release_height", "dip_to_release")  # independent of body size
 
 
@@ -235,7 +236,7 @@ def _temperature(logits: torch.Tensor, y: torch.Tensor) -> float:
 
 def train(baseline=None, real: dict | None = None, use_real: bool = True, samples: int = 16000, epochs: int = 25,
           seed: int = 7, path: Path | None = MODEL_PATH, compare: bool = True,
-          cache_dir: Path | None = CACHE_DIR) -> Ensemble:
+          cache_dir: Path | None = CACHE_DIR, installed: "Ensemble | None" = None) -> Ensemble:
     """Pre-train on simulated shots, evaluate, then fine-tune on any real ones."""
     baseline = baseline or baselines.load()
     if real is None and use_real:
@@ -274,6 +275,10 @@ def train(baseline=None, real: dict | None = None, use_real: bool = True, sample
 
     report = {"note": "Synthetic scores measure how well the simulator's rule was learned, not real accuracy.",
               "synthetic_test": {"ensemble": evaluate.report(test_set["made"], ensemble.predict_batch(test_set)[0])}}
+    if installed is not None:  # the model in use, scored on the very same held-out shots
+        report["installed_synthetic"] = evaluate.report(test_set["made"], installed.predict_batch(test_set)[0])
+    if real is not None:  # before fine-tuning, so these real shots are unseen
+        report["real_without_fine_tuning"] = evaluate.report(real["made"], ensemble.predict_batch(real)[0])
     if compare:
         results = report["synthetic_test"]
         for name, factory in (("previous_small_mlp", small_mlp), ("without_sequence", lambda: ShotNet(False))):
@@ -292,27 +297,70 @@ def train(baseline=None, real: dict | None = None, use_real: bool = True, sample
     report["training"] = {**ensemble.info, "members": MEMBERS, "temperature": round(temperature, 3),
                           "parameters_per_member": sum(p.numel() for p in members[0].parameters())}
 
-    if path:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".tmp")
-        torch.save({"version": VERSION, "members": [m.state_dict() for m in ensemble.members], "stats": stats,
-                    "temperature": temperature, "info": ensemble.info,
-                    "references": {a: (f, torch.from_numpy(s)) for a, (f, s) in references.items()}}, temp)
-        temp.replace(path)
-        (path.parent / REPORT_NAME).write_text(json.dumps(report, indent=2) + "\n")
     ensemble.report = report
+    if path:
+        save(ensemble, path)
     return ensemble
 
 
+def save(ensemble: Ensemble, path: Path = MODEL_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    torch.save({"version": VERSION, "members": [m.state_dict() for m in ensemble.members], "stats": ensemble.stats,
+                "temperature": ensemble.temperature, "info": ensemble.info,
+                "references": {a: (f, torch.from_numpy(s)) for a, (f, s) in ensemble.references.items()}}, temp)
+    temp.replace(path)
+    (path.parent / REPORT_NAME).write_text(json.dumps(ensemble.report, indent=2) + "\n")
+
+
+def load(path: Path = MODEL_PATH) -> Ensemble | None:
+    """The installed model, or None if there is none from this version of the code."""
+    if not path.exists():
+        return None
+    saved = torch.load(path, weights_only=True)
+    if saved.get("version") != VERSION:
+        return None
+    members = []
+    for state in saved["members"]:
+        network = ShotNet()
+        network.load_state_dict(state)
+        members.append(network)
+    references = {a: (f, s.numpy()) for a, (f, s) in saved["references"].items()}
+    return Ensemble(members, saved["stats"], saved["temperature"], references, saved["info"])
+
+
+def brier_problems(report: dict) -> list[str]:
+    """Why a freshly trained model should not replace the installed one (empty if it may)."""
+    problems = []
+    old, new = report.get("installed_synthetic"), report["synthetic_test"]["ensemble"]
+    if old and new["brier"] > old["brier"] + BRIER_TOLERANCE:
+        problems.append(f"simulated-shot Brier got worse: {old['brier']} -> {new['brier']}")
+    real, base = report.get("real", {}), report.get("real_without_fine_tuning")
+    if base and "brier" in real and real["brier"] > base["brier"] + BRIER_TOLERANCE:
+        problems.append(f"fine-tuning hurts on held-out real shots: {base['brier']} -> {real['brier']}")
+    return problems
+
+
+def gated_train(path: Path = MODEL_PATH, force: bool = False, **options) -> tuple[bool, dict]:
+    """Retrain, but keep the installed model if Brier score degrades. Returns (accepted, report)."""
+    installed = load(path)
+    candidate = train(path=None, installed=installed, **options)
+    report = candidate.report
+    problems = brier_problems(report)
+    accepted = force or installed is None or not problems
+    report["gate"] = {"accepted": accepted, "problems": problems, "forced": force and bool(problems),
+                      "real_shot_check": "applied" if "brier" in report.get("real", {}) else
+                      "not possible yet: too few real shots, only the simulated-shot check ran"}
+    if accepted:
+        save(candidate, path)
+    else:  # the installed model stays; record the refusal and the current shot counts beside its scores
+        report_path = path.parent / REPORT_NAME
+        current = json.loads(report_path.read_text()) if report_path.exists() else {}
+        current.update(gate={**report["gate"], "rejected_scores": report["synthetic_test"]["ensemble"]},
+                       groups=report.get("groups"))
+        report_path.write_text(json.dumps(current, indent=2) + "\n")
+    return accepted, report
+
+
 def load_or_train(path: Path = MODEL_PATH) -> Ensemble:
-    if path.exists():
-        saved = torch.load(path, weights_only=True)
-        if saved.get("version") == VERSION:
-            members = []
-            for state in saved["members"]:
-                network = ShotNet()
-                network.load_state_dict(state)
-                members.append(network)
-            references = {a: (f, s.numpy()) for a, (f, s) in saved["references"].items()}
-            return Ensemble(members, saved["stats"], saved["temperature"], references, saved["info"])
-    return train(path=path)
+    return load(path) or train(path=path)

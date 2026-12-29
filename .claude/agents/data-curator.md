@@ -18,9 +18,13 @@ The roster is `config/elite_shooters.json`: 8 NBA and 8 WNBA shooters.
 3. **Stop and report the candidate list. Do not download until the user approves specific videos and time ranges.**
 4. For each approved clip, run `--add URL --player NAME --preview` with `--start`/`--end`, then open the picture it
    prints. Skip the clip if the skeleton is on anyone else, or the player is small in frame.
-5. Run it again without `--preview`, with `--label`. Use `benchmark` for elite form. Use `make` or `miss` only when
+5. Run it again without `--preview`, with `--label` (`unsure` is discarded). Use `benchmark` for elite form. Use `make` or `miss` only when
    every shot in that time range visibly had that result. Set `--angle` to match the camera and `--slowmo` for
    slow-motion footage (otherwise timing is wrong).
+
+## Quality gates
+The script rejects shots with joint visibility under 0.75, a shooter under 30% of frame height, or a moving camera.
+Retraining (`scripts/train.py`) keeps the old model if the Brier score gets worse. Do not override either unasked.
 
 ## Balance
 Alternate leagues. The script refuses to let one league lead by more than 5 shots; do not pass

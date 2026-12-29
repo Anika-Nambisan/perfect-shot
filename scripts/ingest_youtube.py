@@ -60,7 +60,8 @@ def record(args, sequence, reps) -> None:
         print(f"Saved {len(shots)} real {args.label} shot(s) to {path}")
     from app import model  # imported late: PyTorch is slow to load
 
-    print(f"Retrained model: {model.train().info}")
+    accepted, report = model.gated_train()
+    print("Retrained model installed" if accepted else f"Model unchanged: {report['gate']['problems']}")
 
 
 if __name__ == "__main__":

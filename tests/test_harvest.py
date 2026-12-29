@@ -75,3 +75,56 @@ def test_untagged_files_still_load(tmp_path):
                         sequences=sequence[None], angles=np.array([1]), made=np.array([1.0]))
     old = realdata.load(tmp_path)
     assert list(old["leagues"]) == ["user"] and list(old["outcomes"]) == ["make"]
+
+
+def pictures(shifts, zoom=1.0):
+    """A textured background seen by a camera that moves by `shifts` pixels per sample."""
+    import cv2
+
+    scene = cv2.resize(np.random.default_rng(0).integers(0, 255, (90, 120), np.uint8), (640, 480))
+    frames, offset = [], 0
+    for i, shift in enumerate([0, *shifts]):
+        offset += shift
+        matrix = cv2.getRotationMatrix2D((320, 240), 0, zoom ** i)
+        matrix[0, 2] += offset
+        frames.append(cv2.cvtColor(cv2.warpAffine(scene, matrix, (640, 480), borderMode=cv2.BORDER_REFLECT),
+                                   cv2.COLOR_GRAY2BGR))
+    return frames
+
+
+@pytest.mark.parametrize("shifts,zoom,still", [([0, 0, 0], 1.0, True), ([20, 0, 0], 1.0, False),
+                                               ([5] * 8, 1.0, False), ([0, 0, 0], 1.04, False)])
+def test_camera_must_hold_still(shifts, zoom, still):
+    frames = pictures(shifts, zoom)
+    assert (harvest.camera_motion(frames, [(0.4, 0.3, 0.6, 0.8)] * len(frames)) is None) == still
+
+
+def test_small_or_poorly_seen_shooters_are_rejected():
+    from app.events import detect
+    from tests.synth import make_shots
+
+    seq, reps, _ = detect(make_shots(dips=(1.5,)))
+    frames = dict(enumerate(pictures([0, 0])))
+    seq.image[..., 1] = 0.5 + seq.world[..., 1] * 0.45  # large in frame
+    assert harvest.quality_problem(seq, reps[0], 0.9, frames) is None
+    assert "visible" in harvest.quality_problem(seq, reps[0], 0.7, frames)
+    seq.image[..., 1] = 0.5 + seq.world[..., 1] * 0.1
+    assert "frame height" in harvest.quality_problem(seq, reps[0], 0.9, frames)
+
+
+def test_unsure_outcomes_are_discarded_without_downloading(monkeypatch, capsys):
+    monkeypatch.setattr(harvest.ingest, "analyze_source", lambda *a, **k: pytest.fail("downloaded"))
+    args = ["--add", "https://youtu.be/x", "--player", "Sue Bird", "--label", "unsure"]
+    assert harvest.main(args) == 0 and "unsure" in capsys.readouterr().out
+
+
+def test_retraining_keeps_the_old_model_when_brier_worsens(tmp_path, monkeypatch):
+    path = tmp_path / "m.pt"
+    options = dict(use_real=False, samples=800, epochs=2, compare=False, cache_dir=tmp_path / "sim")
+    assert model.gated_train(path=path, **options)[0]  # nothing installed yet
+    before = path.read_bytes()
+    monkeypatch.setattr(model, "BRIER_TOLERANCE", -1.0)  # every candidate now counts as worse
+    accepted, report = model.gated_train(path=path, **options)
+    assert not accepted and "worse" in report["gate"]["problems"][0] and path.read_bytes() == before
+    assert json.loads((tmp_path / "eval_report.json").read_text())["gate"]["accepted"] is False
+    assert model.gated_train(path=path, force=True, **options)[0]

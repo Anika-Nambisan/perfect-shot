@@ -42,12 +42,15 @@ up so you can hear the coach.
 model. A label applies to every shot in the clip, so use `--start`/`--end` to keep makes and misses separate.
 Add `--slowmo 4` for 4x slow-motion footage.
 
+In Claude Code, `/harvest-shots` (or `/harvest-shots WNBA 12`) finds elite-shooter clips, asks before downloading, then records and retrains.
+
 ## Train and evaluate
 ```bash
 .venv/bin/python scripts/train.py
 ```
 Simulates shots (cached in `data/`), trains the ensemble, fine-tunes on any real shots and writes
-`models/eval_report.json`. The first run takes about a minute.
+`models/eval_report.json`. It keeps the old model if the new one has a worse Brier score (`--force` overrides). The first
+run takes about a minute.
 
 YouTube's terms restrict downloading. Set `PERFECT_SHOT_YOUTUBE=0` to turn off URL import in the web app
 (recommended for any public deployment).

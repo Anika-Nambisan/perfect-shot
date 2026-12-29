@@ -29,6 +29,11 @@ OUT_DIR = ROOT / "data" / "harvest"
 LEAGUES = ("NBA", "WNBA")
 MAX_LEAD = 5  # shots one league may be ahead of the other
 MAX_VIDEO_S = 20 * 60
+MIN_SHOT_VISIBILITY = 0.75
+MIN_HEIGHT = 0.30      # head to floor, as a share of frame height
+NOSE_TO_ANKLE = 0.87   # that span as a share of standing height
+MAX_STEP = 0.01        # camera shift (share of width) or zoom between samples
+MAX_DRIFT = 0.04       # total camera shift across one shot
 
 
 def load_roster(path: Path = ROSTER_PATH) -> dict:
@@ -72,6 +77,67 @@ def balance_problem(league: str, adding: int, have: dict) -> str | None:
         return (f"{league} would lead {other} by {lead} shots ({have[league]} + {adding} vs {have[other]}). "
                 f"Harvest {other} next, or pass --allow-imbalance.")
     return None
+
+
+def camera_motion(frames: list, person_boxes: list) -> str | None:
+    """Follow background features between sampled frames; None means the camera held still."""
+    import cv2
+    import numpy as np
+
+    total = np.zeros(2)
+    for before, after, box in zip(frames, frames[1:], person_boxes):
+        height, width = before.shape[:2]
+        mask = np.full((height, width), 255, np.uint8)
+        x0, y0, x1, y1 = box
+        mask[int(max(y0 - 0.05, 0) * height):int(min(y1 + 0.05, 1) * height),
+             int(max(x0 - 0.05, 0) * width):int(min(x1 + 0.05, 1) * width)] = 0  # ignore the shooter
+        gray = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in (before, after)]
+        points = cv2.goodFeaturesToTrack(gray[0], 200, 0.01, 8, mask=mask)
+        if points is None or len(points) < 12:
+            return "could not confirm the camera was still (plain background)"
+        moved, status, _ = cv2.calcOpticalFlowPyrLK(gray[0], gray[1], points, None)
+        keep = status.ravel() == 1
+        matrix = cv2.estimateAffinePartial2D(points[keep], moved[keep])[0] if keep.sum() >= 12 else None
+        if matrix is None:
+            return "camera moved or the shot was cut"
+        centre = np.array([width / 2, height / 2])
+        shift = (matrix[:, :2] @ centre + matrix[:, 2] - centre) / width
+        total += shift
+        if np.linalg.norm(shift) > MAX_STEP or abs(np.hypot(*matrix[0, :2]) - 1) > MAX_STEP:
+            return "camera moved or zoomed"
+    return "camera drifted" if np.linalg.norm(total) > MAX_DRIFT else None
+
+
+def quality_problem(sequence, rep, visibility: float, frames: dict) -> str | None:
+    """Why a detected shot is not good enough to learn from. frames: index -> picture."""
+    import numpy as np
+
+    if visibility < MIN_SHOT_VISIBILITY:
+        return f"joints only {visibility:.2f} visible (need {MIN_SHOT_VISIBILITY})"
+    span = slice(rep.dip, rep.release + 1)
+    height = float(np.median(sequence.image[span, 27:29, 1].max(1) - sequence.image[span, 0, 1])) / NOSE_TO_ANKLE
+    if height < MIN_HEIGHT:
+        return f"shooter fills {height:.0%} of the frame height (need {MIN_HEIGHT:.0%})"
+    picked = sorted(frames)
+    boxes = []
+    for i in picked:
+        seen = sequence.image[i][sequence.vis[i] > 0.5]
+        boxes.append((*seen.min(0), *seen.max(0)) if len(seen) else (0, 0, 0, 0))
+    return camera_motion([frames[i] for i in picked], boxes)
+
+
+def shot_frames(video, start, end, sequence, reps) -> list[dict]:
+    """A few pictures around each shot, about 0.2 s apart, for the camera check."""
+    from app.pose import read_frames
+
+    wanted = []
+    for rep in reps:
+        inside = [i for i, t in enumerate(sequence.t) if rep.t_dip - 0.5 <= t <= rep.t_release + 0.3]
+        step = max(round(0.2 / max(float(sequence.t[1] - sequence.t[0]), 1e-3)), 1)
+        wanted.append(set(inside[::step]))
+    everything = set().union(*wanted)
+    pictures = {i: frame for i, (_, frame) in enumerate(read_frames(video, start, end)) if i in everything}
+    return [{i: pictures[i] for i in indices if i in pictures} for indices in wanted]
 
 
 def search(pairs, roster: dict, per_query: int) -> list[dict]:
@@ -129,8 +195,18 @@ def record(player: dict, label: str, angle: str, key: str, shots: list, folder: 
                   player=player["name"], league=player["league"])
 
 
+def rejected_note(args, player: dict, reason: str) -> None:
+    print(f"  rejected {reason}")
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    with open(OUT_DIR / "rejected.jsonl", "a") as log:
+        log.write(json.dumps({"player": player["name"], "url": args.add, "reason": reason}) + "\n")
+
+
 def add(args, roster: dict) -> int:
     player = find_player(roster, args.player)
+    if args.label == "unsure":
+        print("Discarded: the outcome is unsure, so nothing was downloaded or saved.")
+        return 0
     if not args.label and not args.preview:
         raise SystemExit("--add needs --label (or --preview to look first)")
     with tempfile.TemporaryDirectory() as tmp:
@@ -146,19 +222,30 @@ def add(args, roster: dict) -> int:
         sheet = OUT_DIR / f"{hashlib.sha1(key.encode()).hexdigest()[:12]}.jpg"
         contact_sheet(video, start, end, sequence, reps, player["hand"], sheet)
         print(f"Check the skeleton is on {player['name']}: {sheet}")
+        measured = [(rep_metrics(sequence, r, player["hand"]), rep_sequence(sequence, r, player["hand"])) for r in reps]
+        shots = []
+        for rep, shot, pictures in zip(reps, measured, shot_frames(video, start, end, sequence, reps)):
+            reason = quality_problem(sequence, rep, shot[0]["visibility"], pictures)
+            if reason:
+                rejected_note(args, player, f"shot at {rep.t_release:.1f}s: {reason}")
+            else:
+                shots.append(shot)
+        print(f"{len(shots)} of {len(reps)} shot(s) passed the quality gates")
         if args.preview:
             return 0
-        shots = [(rep_metrics(sequence, r, player["hand"]), rep_sequence(sequence, r, player["hand"])) for r in reps]
+        if not shots:
+            return 1
     problem = balance_problem(player["league"], len(shots), counts())
     if problem and not args.allow_imbalance:
         print(problem, file=sys.stderr)
         return 2
     record(player, args.label, args.angle, key, shots)
+    print(f"Added: {player['league']} {args.label} {len(shots)}")
     if not args.no_train:
         from app import model  # imported late: PyTorch is slow to load
 
-        model.train()
-        print(f"Retrained; see {model.MODEL_PATH.parent / model.REPORT_NAME}")
+        accepted, report = model.gated_train()
+        print("Retrained model installed" if accepted else f"Model unchanged: {report['gate']['problems']}")
     print(f"Shots so far: {counts()}")
     return 0
 
@@ -172,7 +259,7 @@ def main(argv=None) -> int:
     parser.add_argument("--player")
     parser.add_argument("--league", choices=LEAGUES)
     parser.add_argument("--per-query", type=int, default=3)
-    parser.add_argument("--label", choices=ingest.LABELS)
+    parser.add_argument("--label", choices=(*ingest.LABELS, "unsure"), help="unsure is discarded")
     parser.add_argument("--start", help="seconds or M:SS")
     parser.add_argument("--end", help="seconds or M:SS")
     parser.add_argument("--angle", default="45", choices=baseline.ANGLES)
