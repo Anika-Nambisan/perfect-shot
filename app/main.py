@@ -117,7 +117,7 @@ def analyze(file: UploadFile | None = File(None), youtube_url: str = Form(""), s
 def job_status(job_id: str):
     if job_id not in jobs:
         raise HTTPException(404, "Unknown or expired job")
-    return {k: v for k, v in jobs[job_id].items() if k != "dir"}
+    return {k: v for k, v in dict(jobs[job_id]).items() if k != "dir"}  # copy: the worker writes it
 
 
 @app.get("/api/jobs/{job_id}/video")

@@ -1,4 +1,7 @@
+import functools
 import subprocess
+import threading
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import imageio_ffmpeg
 import pytest
@@ -56,3 +59,24 @@ def test_dataset_replaces_same_source(tmp_path):
     ingest.save_rows([{"source_key": "b", "v": 2}], "b", path)
     ingest.save_rows([{"source_key": "a", "v": 3}], "a", path)
     assert [r["v"] for r in ingest.load_dataset(path)] == [2, 3]
+
+
+@pytest.fixture
+def local_site(tmp_path):
+    """Serves one 6-second video, so the downloader can be tested without the internet."""
+    site = tmp_path / "site"
+    site.mkdir()
+    make_video(site / "clip.mp4", seconds=6)
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=str(site))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}/clip.mp4"
+    server.shutdown()
+
+
+@pytest.mark.parametrize("start,end,seconds", [(2.0, 4.0, 2.0), (None, None, 6.0)])
+def test_download_section_with_bundled_ffmpeg(local_site, tmp_path, start, end, seconds):
+    folder = tmp_path / "out"
+    folder.mkdir()
+    times = [t for t, _ in read_frames(ingest.fetch(local_site, folder, start, end))]
+    assert times[-1] - times[0] == pytest.approx(seconds, abs=0.2)

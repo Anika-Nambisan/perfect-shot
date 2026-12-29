@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 
 import imageio_ffmpeg
 import yt_dlp
+from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
 from yt_dlp.utils import download_range_func
 
 from .events import detect
@@ -37,17 +38,19 @@ def is_youtube_url(url: str) -> bool:
     return parsed.scheme in ("http", "https") and parsed.hostname in YOUTUBE_HOSTS
 
 
-def download_youtube(url: str, folder: Path, start: float | None, end: float | None) -> Path:
-    """Download video only (no audio). With start/end, only that section is fetched."""
-    if not is_youtube_url(url):
-        raise ValueError("Only YouTube URLs are accepted")
+def download_options(folder: Path, start: float | None, end: float | None) -> dict:
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    # yt-dlp's section downloader ignores the "ffmpeg_location" option when used as a library,
+    # so the pip-installed ffmpeg also has to be registered in its context variable.
+    FFmpegPostProcessor._ffmpeg_location.set(ffmpeg)
     options = {
-        "format": "bv*[height<=720][ext=mp4]/bv*[height<=720]/b[height<=720]",
+        "format": "bv*[height<=720][ext=mp4]/bv*[height<=720]/b[height<=720]/b",
         "outtmpl": str(folder / "%(id)s.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "ffmpeg_location": imageio_ffmpeg.get_ffmpeg_exe(),
+        "noprogress": True,
+        "ffmpeg_location": ffmpeg,
         "js_runtimes": {name: {} for name in ("deno", "node") if shutil.which(name)},
     }
     if start is not None or end is not None:
@@ -61,12 +64,23 @@ def download_youtube(url: str, folder: Path, start: float | None, end: float | N
             if (info.get("duration") or 0) > MAX_DOWNLOAD_S:
                 return "Video is longer than 10 minutes; pass start and end"
         options["match_filter"] = too_long
-    with yt_dlp.YoutubeDL(options) as ydl:
+    return options
+
+
+def fetch(url: str, folder: Path, start: float | None, end: float | None) -> Path:
+    with yt_dlp.YoutubeDL(download_options(folder, start, end)) as ydl:
         ydl.download([url])
     files = [p for p in folder.iterdir() if p.is_file() and p.suffix != ".part"]
     if not files:
         raise ValueError("Nothing was downloaded (video too long, private or unavailable)")
     return max(files, key=lambda p: p.stat().st_size)
+
+
+def download_youtube(url: str, folder: Path, start: float | None, end: float | None) -> Path:
+    """Download video only (no audio). With start/end, only that section is fetched."""
+    if not is_youtube_url(url):
+        raise ValueError("Only YouTube URLs are accepted")
+    return fetch(url, folder, start, end)
 
 
 def analyze_source(source: str, workdir: Path, hand="right", start=None, end=None, slowmo=1.0, progress=None):

@@ -38,9 +38,14 @@ def signals(seq: PoseSequence, hand: str) -> dict:
     knees = np.stack([g.joint_angle(w[:, g.HIP[s]], w[:, g.KNEE[s]], w[:, g.ANKLE[s]]) for s in ("left", "right")])
     weights = np.stack([np.minimum(seq.vis[:, g.KNEE[s]], seq.vis[:, g.ANKLE[s]]) for s in ("left", "right")]) + 1e-6
     wrist = w[:, g.WRIST[hand]]
+
+    def filled(angle):
+        """Interpolate across frames with no person, so they cannot fake a fast elbow."""
+        return np.interp(seq.t, seq.t[seq.valid], angle[seq.valid]) if seq.valid.any() else angle
+
     return {
-        "knee": (knees * weights).sum(0) / weights.sum(0),
-        "elbow": g.joint_angle(w[:, g.SHOULDER[hand]], w[:, g.ELBOW[hand]], wrist),
+        "knee": filled((knees * weights).sum(0) / weights.sum(0)),
+        "elbow": filled(g.joint_angle(w[:, g.SHOULDER[hand]], w[:, g.ELBOW[hand]], wrist)),
         "over_head": g.height_along(up, wrist, w[:, g.NOSE]) / torso,
         "over_shoulder": g.height_along(up, wrist, w[:, g.SHOULDER[hand]]) / torso,
     }
