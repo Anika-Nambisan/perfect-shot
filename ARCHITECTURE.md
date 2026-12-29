@@ -8,6 +8,12 @@ video or YouTube link
   -> compare with baseline    app/baseline.py  (config/baseline_standards.json)
   -> make %, #1 fix           app/model.py, app/coach.py  (PyTorch)
   -> skeleton video + UI      app/overlay.py, app/main.py, static/
+
+live camera (Rep-Counter)
+  -> 3D pose in the browser   static/live/live.mjs     (MediaPipe for web)
+  -> dip, set point, release  static/live/detector.mjs
+  -> POST /api/score-rep      app/live.py -> same measurements, model and coach as above
+  -> full-screen flash, voice static/live/live.mjs
 ```
 
 ## Libraries
@@ -46,7 +52,8 @@ MediaPipe cannot see the ball, so everything is inferred from the body.
 1. **Rep gate:** the shooting wrist rises above the nose. After a shot, a 2.5 s cooldown applies.
 2. **Release:** the moment the elbow is extending fastest (at least 90°/s), refined to the first frame within 5° of
    full extension. The elbow must reach 130°, or it is not counted.
-3. **Dip:** the lowest knee angle in the 1.5 s before release (the last frame near the minimum, where the drive starts).
+3. **Dip:** the lowest knee angle from 1.5 s to 0.15 s before release (the last frame near the minimum, where the
+   drive starts). Stopping short of release keeps knees that bend again in mid-air from counting as the dip.
 4. **Set point:** the most-bent elbow between dip and release with the wrist at shoulder height or higher.
 
 A shot is skipped, with a reason shown, if the arm or legs were hidden or the clip starts mid-shot.
@@ -84,7 +91,7 @@ to 24 evenly spaced steps: a 6 × 24 grid describing the shape of the motion. It
 
 ## The baseline
 `config/baseline_standards.json` holds a target window per metric, separately for Front, 45° and 90° side.
-(The app's screen offers Front and 45°; 90° is ready for live camera mode.) Shot mechanics have their own windows,
+Shot mechanics have their own windows,
 all coaching conventions, which drive coaching cues but not the similarity score.
 
 **These are mostly not scientific optima.** Only the knee window comes from a study: Cabarkapa et al. (2022),
@@ -166,14 +173,32 @@ ranges are safer.
 **Integrated gradients:** walk in small steps from an ideal simulated rep to yours, and add up how much each input
 pushed the output along the way, both summary numbers and sequence channels. Among measurements *outside* their
 window, the one with the most negative push becomes the fix, so the coach never "fixes" something already in range.
-In Rep-Counter mode the most frequent fix is reported as the recurring flaw.
+Over a session, or a video with several shots, the most frequent fix is reported as the recurring flaw.
+
+## Live mode
+The phone runs pose tracking itself, so no video leaves it. After each shot it sends the pose points for that second
+or two to the computer, which computes the measurements with the same Python code used for uploads and replies with
+the score. The browser's shot detector is a port of `app/events.py`; `tests/test_live.py` checks that both find the
+same shots. A release is confirmed about half a second after it happens.
+
+The flash and "% FORM" show the **similarity score**, not make %: green from 85, amber from 65, red below.
+
+**Make tracking (90° side view only).** You tap both edges of the rim once. For 3.5 s after each release the app
+looks, in a box around the rim, for orange pixels that are moving. Seen above the rim and then below it within its
+width is a make; crossing beside it is a miss; anything else is **unsure**. You can correct any result in the session
+summary. Makes and misses are saved to `data/real_shots/` and used the next time the model is trained
+(`scripts/train.py`).
 
 ## Limits
-* Shot detection and accuracy have been tested on synthetic motion only. Check against real footage and tune the
-  thresholds in `app/events.py`.
+* Shot detection has been tested on synthetic motion and one real courtside clip (three shots found once the video
+  was cropped to the shooter). Check it on your own footage and tune `app/events.py` and `detector.mjs` together.
+* Live mode has been tested in a desktop browser with a video standing in for the camera. It has **not** been tried
+  on a phone, so frame rate, speech, screen wake lock and the rim tap there are unverified.
+* Make tracking has only been unit-tested with made-up ball paths, never on real ball footage. A ball passing in
+  front of the net can read as a make, and an orange shirt near the rim can confuse it.
+* From the 90° side you stand 6 m or more away and appear small, so form readings there are less trustworthy.
 * Pose follows one person. On a courtside clip of a small, distant player, it tracked a spectator instead.
 * The subject needs to be large in frame. At about 190 pixels tall, elbow angles were off by around 20°.
 * A catch above the head followed by a full arm extension could count as a rep.
 * Front-on views make elbow and knee angles less reliable, since they bend mostly in depth.
-* Rep-Counter counts during playback of an uploaded video, not live from the camera.
 * Jobs live in memory and there is no login: intended for local or single-user use.

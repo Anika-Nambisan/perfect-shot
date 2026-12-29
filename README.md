@@ -8,6 +8,7 @@ Developed on macOS (Apple silicon) with Python 3.15.
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
+npm install    # the pose library that live mode runs in the browser
 curl -L -o models/pose_landmarker_full.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
 ```
 
@@ -15,10 +16,22 @@ curl -L -o models/pose_landmarker_full.task https://storage.googleapis.com/media
 ```bash
 .venv/bin/uvicorn app.main:app --port 8000
 ```
-To open it from a phone on the same Wi-Fi, add `--host 0.0.0.0` and visit `http://<your-computer-ip>:8000`.
-There is no login, so only do that on a network you trust.
-
 The model trains itself on first use, which takes about a minute.
+
+## Use it on your phone (live Rep-Counter)
+Phones only allow camera access over https, so run this on a computer on the same Wi-Fi:
+
+```bash
+.venv/bin/python scripts/serve_https.py
+```
+It prints an address like `https://192.168.1.20:8443`. Open it on the phone. The certificate is one you made
+yourself, so the browser warns you: choose to continue to the site (Safari: Show Details, then "visit this website").
+There is no login, so only run it on a network you trust. Outdoor courts often have no Wi-Fi; a phone hotspot that
+your laptop joins works too.
+
+Stand the phone upright with the selfie camera facing you, tap **Start**, allow the camera, and walk back during the
+countdown. For the 90° side view, first tap the left and right edges of the rim on screen. Turn the ringer and volume
+up so you can hear the coach.
 
 ## Ingest clips
 ```bash
@@ -41,6 +54,6 @@ YouTube's terms restrict downloading. Set `PERFECT_SHOT_YOUTUBE=0` to turn off U
 
 ## Develop
 ```bash
-.venv/bin/pytest
-npm install && npm run css    # only after changing classes in static/
+.venv/bin/pytest              # needs Node for the live-mode tests
+npm run css                   # only after changing classes in static/
 ```
