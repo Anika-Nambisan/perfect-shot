@@ -53,14 +53,6 @@ def test_extract_on_video_without_people(tmp_path):
     assert not seq.valid.any() and seq.t[-1] == pytest.approx(0.48, abs=0.05)
 
 
-def test_dataset_replaces_same_source(tmp_path):
-    path = tmp_path / "d.jsonl"
-    ingest.save_rows([{"source_key": "a", "v": 1}], "a", path)
-    ingest.save_rows([{"source_key": "b", "v": 2}], "b", path)
-    ingest.save_rows([{"source_key": "a", "v": 3}], "a", path)
-    assert [r["v"] for r in ingest.load_dataset(path)] == [2, 3]
-
-
 @pytest.fixture
 def local_site(tmp_path):
     """Serves one 6-second video, so the downloader can be tested without the internet."""

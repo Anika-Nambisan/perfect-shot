@@ -1,0 +1,52 @@
+"""Real labelled shots on disk, one file per source clip, used to fine-tune the model."""
+import hashlib
+from pathlib import Path
+
+import numpy as np
+
+from .baseline import ANGLES
+from .metrics import FEATURE_KEYS
+
+REAL_DIR = Path(__file__).resolve().parent.parent / "data" / "real_shots"
+RESULTS = ("make", "miss")
+
+
+def _path(source_key: str, folder: Path) -> Path:
+    return folder / f"{hashlib.sha1(source_key.encode()).hexdigest()[:16]}.npz"
+
+
+def remove(source_key: str, folder: Path = REAL_DIR) -> None:
+    _path(source_key, folder).unlink(missing_ok=True)
+
+
+def save(source_key: str, labels: list[str], angle: str, shots: list[tuple[dict, np.ndarray]],
+         folder: Path = REAL_DIR) -> Path:
+    """shots: (features, sequence) per rep. Saving the same source again replaces it."""
+    if len(labels) != len(shots) or not shots or set(labels) - set(RESULTS):
+        raise ValueError("Each shot needs a 'make' or 'miss' label")
+    folder.mkdir(parents=True, exist_ok=True)
+    path = _path(source_key, folder)
+    temp = path.with_suffix(".tmp.npz")
+    np.savez_compressed(
+        temp,
+        features=np.array([[f[k] for k in FEATURE_KEYS] for f, _ in shots], np.float32),
+        sequences=np.stack([s for _, s in shots]).astype(np.float32),
+        angles=np.full(len(shots), ANGLES.index(angle)),
+        made=np.array([label == "make" for label in labels], np.float32),
+    )
+    temp.replace(path)
+    return path
+
+
+def load(folder: Path = REAL_DIR) -> dict | None:
+    """All real shots, with `source` marking which clip each came from."""
+    files = sorted(p for p in folder.glob("*.npz") if not p.name.endswith(".tmp.npz")) if folder.exists() else []
+    parts = []
+    for number, path in enumerate(files):
+        with np.load(path) as saved:
+            part = dict(saved)
+        part["source"] = np.full(len(part["made"]), number)
+        parts.append(part)
+    if not parts:
+        return None
+    return {key: np.concatenate([p[key] for p in parts]) for key in parts[0]}

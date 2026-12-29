@@ -1,24 +1,241 @@
 {
   "version": 1,
   "metrics": {
-    "elbow_release": {"label": "Elbow extension at release", "unit": "deg", "tolerance": 15,
-      "source": "coaching convention", "note": "Near-full extension; 180 is a straight arm."},
-    "knee_dip": {"label": "Knee angle at dip", "unit": "deg", "tolerance": 15, "source": "study",
-      "note": "Cabarkapa et al. 2022, Sports 10(1):2. Group means 104-110 deg (SD about 11), 29 recreational male players. Proficient and non-proficient shooters did not differ, so this is a typical range, not a proven optimum."},
-    "alignment": {"label": "Shoulder-hip twist at release", "unit": "deg", "tolerance": 10,
-      "source": "coaching convention", "note": "Shoulders and hips roughly turned together."},
-    "release_height": {"label": "Release height (wrist above hips / torso)", "unit": "x torso", "tolerance": 0.25,
-      "source": "coaching convention", "note": "A high release with the arm up. Studies measure ball height over body height, which is not comparable."},
-    "dip_to_release": {"label": "Dip-to-release time", "unit": "s", "tolerance": 0.2,
-      "source": "coaching convention", "note": "A quick, continuous one-motion shot."}
+    "elbow_release": {
+      "label": "Elbow extension at release",
+      "unit": "deg",
+      "tolerance": 15,
+      "source": "coaching convention",
+      "note": "Near-full extension; 180 is a straight arm."
+    },
+    "knee_dip": {
+      "label": "Knee angle at dip",
+      "unit": "deg",
+      "tolerance": 15,
+      "source": "study",
+      "note": "Cabarkapa et al. 2022, Sports 10(1):2. Group means 104-110 deg (SD about 11), 29 recreational male players. Proficient and non-proficient shooters did not differ, so this is a typical range, not a proven optimum."
+    },
+    "alignment": {
+      "label": "Shoulder-hip twist at release",
+      "unit": "deg",
+      "tolerance": 10,
+      "source": "coaching convention",
+      "note": "Shoulders and hips roughly turned together."
+    },
+    "release_height": {
+      "label": "Release height (wrist above hips / torso)",
+      "unit": "x torso",
+      "tolerance": 0.25,
+      "source": "coaching convention",
+      "note": "A high release with the arm up. Studies measure ball height over body height, which is not comparable."
+    },
+    "dip_to_release": {
+      "label": "Dip-to-release time",
+      "unit": "s",
+      "tolerance": 0.2,
+      "source": "coaching convention",
+      "note": "A quick, continuous one-motion shot."
+    }
   },
   "base_windows": {
-    "45": {"elbow_release": [155, 180], "knee_dip": [95, 120], "alignment": [0, 20], "release_height": [1.7, 2.3], "dip_to_release": [0.4, 0.8]},
-    "front": {"elbow_release": [150, 180], "knee_dip": [92, 125], "alignment": [0, 20], "release_height": [1.7, 2.3], "dip_to_release": [0.4, 0.8]}
+    "45": {
+      "elbow_release": [
+        155,
+        180
+      ],
+      "knee_dip": [
+        95,
+        120
+      ],
+      "alignment": [
+        0,
+        20
+      ],
+      "release_height": [
+        1.7,
+        2.3
+      ],
+      "dip_to_release": [
+        0.4,
+        0.8
+      ]
+    },
+    "front": {
+      "elbow_release": [
+        150,
+        180
+      ],
+      "knee_dip": [
+        92,
+        125
+      ],
+      "alignment": [
+        0,
+        20
+      ],
+      "release_height": [
+        1.7,
+        2.3
+      ],
+      "dip_to_release": [
+        0.4,
+        0.8
+      ]
+    },
+    "90": {
+      "elbow_release": [
+        155,
+        180
+      ],
+      "knee_dip": [
+        95,
+        120
+      ],
+      "alignment": [
+        0,
+        20
+      ],
+      "release_height": [
+        1.7,
+        2.3
+      ],
+      "dip_to_release": [
+        0.4,
+        0.8
+      ]
+    }
   },
-  "benchmarks": {"45": {}, "front": {}},
+  "benchmarks": {
+    "45": {},
+    "front": {},
+    "90": {}
+  },
   "windows": {
-    "45": {"elbow_release": [155, 180], "knee_dip": [95, 120], "alignment": [0, 20], "release_height": [1.7, 2.3], "dip_to_release": [0.4, 0.8]},
-    "front": {"elbow_release": [150, 180], "knee_dip": [92, 125], "alignment": [0, 20], "release_height": [1.7, 2.3], "dip_to_release": [0.4, 0.8]}
+    "45": {
+      "elbow_release": [
+        155,
+        180
+      ],
+      "knee_dip": [
+        95,
+        120
+      ],
+      "alignment": [
+        0,
+        20
+      ],
+      "release_height": [
+        1.7,
+        2.3
+      ],
+      "dip_to_release": [
+        0.4,
+        0.8
+      ]
+    },
+    "front": {
+      "elbow_release": [
+        150,
+        180
+      ],
+      "knee_dip": [
+        92,
+        125
+      ],
+      "alignment": [
+        0,
+        20
+      ],
+      "release_height": [
+        1.7,
+        2.3
+      ],
+      "dip_to_release": [
+        0.4,
+        0.8
+      ]
+    },
+    "90": {
+      "elbow_release": [
+        155,
+        180
+      ],
+      "knee_dip": [
+        95,
+        120
+      ],
+      "alignment": [
+        0,
+        20
+      ],
+      "release_height": [
+        1.7,
+        2.3
+      ],
+      "dip_to_release": [
+        0.4,
+        0.8
+      ]
+    }
+  },
+  "mechanics": {
+    "trajectory_angle": {
+      "label": "Wrist path into release",
+      "unit": "deg",
+      "window": [
+        10,
+        90
+      ],
+      "tolerance": 15,
+      "source": "coaching convention",
+      "note": "Upward push; near or below 0 is a flat push. Wrist path, not ball flight."
+    },
+    "knee_lag": {
+      "label": "Leg drive to release",
+      "unit": "s",
+      "window": [
+        0.1,
+        0.32
+      ],
+      "tolerance": 0.08,
+      "source": "coaching convention",
+      "note": "Time from mid leg drive to release; a long gap leaks leg power."
+    },
+    "sway": {
+      "label": "Sideways drift",
+      "unit": "x torso",
+      "window": [
+        0,
+        0.15
+      ],
+      "tolerance": 0.08,
+      "source": "coaching convention",
+      "angles": [
+        "front"
+      ],
+      "note": "Front view with a still camera only."
+    },
+    "shoulder_release": {
+      "label": "Elbow lift at release",
+      "unit": "deg",
+      "window": [
+        128,
+        165
+      ],
+      "tolerance": 10,
+      "source": "coaching convention",
+      "note": "Angle between trunk and upper arm."
+    },
+    "hitch": {
+      "label": "Arm hitch",
+      "unit": "score",
+      "window": [
+        0,
+        0.3
+      ],
+      "tolerance": 0.2,
+      "source": "coaching convention",
+      "note": "0 is one smooth push; higher means the arm stalls and restarts."
+    }
   }
 }

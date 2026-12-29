@@ -1,6 +1,5 @@
 """Turn measurements into make %, similarity score and the one thing to fix."""
 from . import baseline as baselines
-from .metrics import METRIC_KEYS
 
 # (spoken cue, full coaching line) for a value below / above its window.
 CUES = {
@@ -14,34 +13,53 @@ CUES = {
                        ("Don't overreach", "Stay balanced; don't stretch past your natural release.")),
     "dip_to_release": (("Slow down", "Slow down slightly and let your legs lead."),
                        ("Quicker release", "Go up in one motion; don't pause at your set point.")),
+    "trajectory_angle": (("Shoot it up", "Push up through the ball; your release path is flat."),
+                         ("Follow through", "Push toward the rim, not straight up.")),
+    "knee_lag": (("Legs first", "Start your legs before your arm."),
+                 ("Use your legs", "Flow from your legs into the release; don't let the leg power die.")),
+    "sway": (("Stay balanced", "Go straight up and land where you started."),
+             ("Stay balanced", "Go straight up; you're drifting sideways.")),
+    "shoulder_release": (("Elbow up", "Finish with your elbow higher."),
+                         ("Shoot forward", "Release out toward the rim, not back over your head.")),
+    "hitch": (("One motion", "Keep the ball moving in one smooth motion."),
+              ("One motion", "Your arm stalls on the way up; make it one smooth motion.")),
 }
 GOOD = ("Great form", "Everything is in range. Repeat that shot.")
+# Which measurements each sequence channel's attribution counts towards.
+CHANNEL_METRICS = {"elbow": ("elbow_release", "hitch"), "knee": ("knee_dip",),
+                   "shoulder": ("shoulder_release",), "wrist_height": ("release_height",)}
 
 
-def reference_rep(angle: str, baseline: dict) -> dict:
-    return {k: sum(baseline["windows"][angle][k]) / 2 for k in METRIC_KEYS}
-
-
-def top_fix(comparison: dict, attribution: dict, baseline: dict) -> dict:
-    """Among out-of-window metrics, the one the model says costs the most."""
-    outside = [k for k in METRIC_KEYS if comparison[k]["delta"] != 0]
+def top_fix(rows: dict, by_feature: dict, by_channel: dict, baseline: dict) -> dict:
+    """Among out-of-window measurements, the one the model says costs the most."""
+    outside = [k for k, row in rows.items() if row["delta"] != 0]
     if not outside:
         return {"metric": None, "cue": GOOD[0], "text": GOOD[1]}
-    worst = min(outside, key=lambda k: attribution[k])
-    if attribution[worst] >= 0:  # model sees no cost: fall back to the biggest miss
-        worst = max(outside, key=lambda k: abs(comparison[k]["delta"]) / baseline["metrics"][k]["tolerance"])
-    cue, text = CUES[worst][comparison[worst]["delta"] > 0]
+    cost = {k: by_feature.get(k, 0.0) for k in outside}
+    for channel, keys in CHANNEL_METRICS.items():
+        for key in keys:
+            if key in cost:
+                cost[key] += by_channel[channel] / len(keys)
+    worst = min(outside, key=cost.get)
+    if cost[worst] >= 0:  # model sees no cost: fall back to the biggest miss
+        info = {**baseline["metrics"], **baseline["mechanics"]}
+        worst = max(outside, key=lambda k: abs(rows[k]["delta"]) / info[k]["tolerance"])
+    cue, text = CUES[worst][rows[worst]["delta"] > 0]
     return {"metric": worst, "cue": cue, "text": text}
 
 
-def assess(metrics: dict, angle: str, model, baseline: dict) -> dict:
-    comparison = baselines.compare(metrics, angle, baseline)
-    attribution = model.attribute(metrics, reference_rep(angle, baseline), angle)
+def assess(features: dict, sequence, angle: str, model, baseline: dict) -> dict:
+    comparison = baselines.compare(features, angle, baseline)
+    mechanics = baselines.compare_mechanics(features, angle, baseline)
+    probability, spread = model.predict(features, sequence, angle)
+    by_feature, by_channel = model.attribute(features, sequence, angle)
     return {
-        "make_probability": round(100 * model.predict(metrics, angle)),
+        "make_probability": round(100 * probability),
+        "uncertainty": round(100 * spread),
         "similarity": round(baselines.similarity(comparison)),
         "metrics": comparison,
-        "fix": top_fix(comparison, attribution, baseline),
+        "mechanics": mechanics,
+        "fix": top_fix({**comparison, **mechanics}, by_feature, by_channel, baseline),
     }
 
 

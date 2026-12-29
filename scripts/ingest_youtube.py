@@ -10,8 +10,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app import baseline, ingest  # noqa: E402
-from app.metrics import rep_metrics  # noqa: E402
+from app import baseline, ingest, realdata  # noqa: E402
+from app.metrics import METRIC_KEYS, rep_metrics  # noqa: E402
+from app.sequence import rep_sequence  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -21,7 +22,7 @@ def main(argv=None) -> int:
     parser.add_argument("--start", help="seconds or M:SS")
     parser.add_argument("--end", help="seconds or M:SS")
     parser.add_argument("--hand", default="right", choices=("right", "left"))
-    parser.add_argument("--angle", default="45", choices=("front", "45"))
+    parser.add_argument("--angle", default="45", choices=baseline.ANGLES)
     parser.add_argument("--slowmo", type=float, default=1.0, help="4 if the footage is 4x slow motion")
     args = parser.parse_args(argv)
     if args.slowmo <= 0:
@@ -47,15 +48,16 @@ def main(argv=None) -> int:
 
 def record(args, sequence, reps) -> None:
     key = f"{args.source}|{args.start}|{args.end}|{args.hand}"
-    measured = [rep_metrics(sequence, rep, args.hand) for rep in reps]
-    rows = [{"source_key": key, "source": args.source, "rep": rep.number, "label": args.label,
-             "angle": args.angle, "hand": args.hand, "metrics": m} for rep, m in zip(reps, measured)]
-    ingest.save_rows(rows, key)
-    print(f"Saved {len(rows)} {args.label} row(s) to {ingest.DATASET}")
+    shots = [(rep_metrics(sequence, rep, args.hand), rep_sequence(sequence, rep, args.hand)) for rep in reps]
     if args.label == "benchmark":
+        realdata.remove(key)
         standards = baseline.load()
+        measured = [{k: features[k] for k in METRIC_KEYS} for features, _ in shots]
         baseline.save(baseline.add_benchmark(standards, args.angle, key, measured))
         print(f"Updated {args.angle} windows in {baseline.BASELINE_PATH}")
+    else:
+        path = realdata.save(key, [args.label] * len(shots), args.angle, shots)
+        print(f"Saved {len(shots)} real {args.label} shot(s) to {path}")
     from app import model  # imported late: PyTorch is slow to load
 
     print(f"Retrained model: {model.train().info}")

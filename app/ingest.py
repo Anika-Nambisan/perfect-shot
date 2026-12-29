@@ -1,5 +1,4 @@
-"""Turn a YouTube URL or local file into detected reps, and record labelled ones."""
-import json
+"""Turn a YouTube URL or local file into detected reps."""
 import re
 import shutil
 from pathlib import Path
@@ -13,8 +12,6 @@ from yt_dlp.utils import download_range_func
 from .events import detect
 from .pose import extract_pose
 
-ROOT = Path(__file__).resolve().parent.parent
-DATASET = ROOT / "data" / "dataset.jsonl"
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtube-nocookie.com"}
 LABELS = ("benchmark", "make", "miss")
 MAX_DOWNLOAD_S = 600
@@ -98,18 +95,3 @@ def analyze_source(source: str, workdir: Path, hand="right", start=None, end=Non
     sequence = extract_pose(video, start, end, slowmo, progress)
     clean, reps, rejected = detect(sequence, hand)
     return video, start, end, clean, reps, rejected
-
-
-def load_dataset(path: Path = DATASET) -> list[dict]:
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-
-
-def save_rows(rows: list[dict], source_key: str, path: Path = DATASET) -> None:
-    """Replace any earlier rows from the same source so re-ingesting never duplicates."""
-    kept = [r for r in load_dataset(path) if r["source_key"] != source_key]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    temp.write_text("".join(json.dumps(r) + "\n" for r in kept + rows))
-    temp.replace(path)

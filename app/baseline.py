@@ -7,7 +7,7 @@ import numpy as np
 from .metrics import METRIC_KEYS
 
 BASELINE_PATH = Path(__file__).resolve().parent.parent / "config" / "baseline_standards.json"
-ANGLES = ("front", "45")
+ANGLES = ("front", "45", "90")
 PRIOR_STRENGTH = 10  # benchmark reps needed to move a window halfway from the research value
 
 
@@ -34,6 +34,20 @@ def compare(metrics: dict, angle: str, baseline: dict) -> dict:
             "value": value, "window": [low, high], "delta": round(delta, 3),
             "score": round(100 * float(np.exp(-0.5 * (delta / info["tolerance"]) ** 2)), 1),
         }
+    return rows
+
+
+def compare_mechanics(features: dict, angle: str, baseline: dict) -> dict:
+    """Same idea for the shot mechanics that this camera angle can see. Not part of similarity."""
+    rows = {}
+    for key, info in baseline["mechanics"].items():
+        if angle not in info.get("angles", ANGLES):
+            continue
+        low, high = info["window"]
+        value = features[key]
+        delta = value - low if value < low else value - high if value > high else 0.0
+        rows[key] = {"label": info["label"], "unit": info["unit"], "source": info["source"],
+                     "value": value, "window": [low, high], "delta": round(delta, 3)}
     return rows
 
 

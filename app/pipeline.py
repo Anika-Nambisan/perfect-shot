@@ -4,6 +4,7 @@ from pathlib import Path
 from . import baseline as baselines
 from . import coach, ingest, overlay
 from .metrics import rep_metrics
+from .sequence import rep_sequence
 
 
 def analyze(source: str, workdir: Path, model, hand="right", angle="45", start=None, end=None,
@@ -13,7 +14,8 @@ def analyze(source: str, workdir: Path, model, hand="right", angle="45", start=N
     video, clip_start, clip_end, seq, reps, rejected = ingest.analyze_source(
         source, workdir, hand, start, end, slowmo, lambda frames: notify("Finding your pose", frames))
     standards = baselines.load()
-    assessments = [coach.assess(rep_metrics(seq, rep, hand), angle, model, standards) for rep in reps]
+    assessments = [coach.assess(rep_metrics(seq, rep, hand), rep_sequence(seq, rep, hand), angle, model, standards)
+                   for rep in reps]
     notify("Drawing skeleton overlay")
     fps = overlay.render(video, clip_start, clip_end, seq, reps, hand, workdir / "overlay.mp4", slowmo)
 

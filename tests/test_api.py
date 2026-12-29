@@ -5,7 +5,7 @@ import imageio_ffmpeg
 import pytest
 from fastapi.testclient import TestClient
 
-from app import ingest, main, model, pipeline
+from app import ingest, main, pipeline
 from tests.synth import make_shots
 from app.events import detect
 
@@ -34,6 +34,11 @@ def upload(clip, **data):
         return client.post("/api/analyze", files={"file": ("c.mov", handle)}, data=data)
 
 
+@pytest.fixture(autouse=True)
+def test_model(monkeypatch, ensemble):
+    monkeypatch.setattr(main, "current_model", lambda: ensemble)
+
+
 def test_static_page():
     assert "PERFECT" in client.get("/").text
     assert client.get("/app.css").status_code == client.get("/app.js").status_code == 200
@@ -47,15 +52,16 @@ def test_video_without_a_person(clip):
     assert video.status_code == 206 and len(video.content) == 100
 
 
-def test_full_result_from_detected_reps(clip, tmp_path, monkeypatch):
+def test_full_result_from_detected_reps(clip, tmp_path, monkeypatch, ensemble):
     """Swap only the pose estimator for the synthetic shooter; everything else is real."""
     seq = make_shots(dips=(1.5, 5.0), release_elbow=140)
     clean, reps, rejected = detect(seq)
     monkeypatch.setattr(ingest, "analyze_source",
                         lambda *a, **k: (clip, None, None, clean, reps, rejected))
-    result = pipeline.analyze("x", tmp_path, model.train(rows=[], path=None, epochs=10))
+    result = pipeline.analyze("x", tmp_path, ensemble)
     assert result["summary"]["count"] == 2
     assert result["summary"]["recurring"]["metric"] == "elbow_release"
+    assert "knee_lag" in result["reps"][0]["mechanics"] and result["reps"][0]["uncertainty"] >= 0
     assert result["reps"][0]["video_time"] == pytest.approx(2.15, abs=0.2)
     assert (tmp_path / "overlay.mp4").stat().st_size > 1000
 

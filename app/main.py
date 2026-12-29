@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import ingest, model as models, pipeline
+from .baseline import ANGLES
 
 STATIC = Path(__file__).resolve().parent.parent / "static"
 MAX_UPLOAD = 500 * 1024 * 1024
@@ -80,7 +81,7 @@ def config():
 def analyze(file: UploadFile | None = File(None), youtube_url: str = Form(""), start: str = Form(""),
             end: str = Form(""), hand: str = Form("right"), angle: str = Form("45"), slowmo: float = Form(1.0)):
     url = youtube_url.strip()
-    if hand not in ("right", "left") or angle not in ("front", "45"):
+    if hand not in ("right", "left") or angle not in ANGLES:
         raise HTTPException(422, "Unknown hand or camera angle")
     if not 1 <= slowmo <= 16:
         raise HTTPException(422, "Slow-motion factor must be between 1 and 16")

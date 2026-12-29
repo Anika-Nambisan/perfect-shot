@@ -20,6 +20,7 @@ class PoseSequence:
     image: np.ndarray  # (N, 33, 2) normalised 0..1 image coordinates, for the overlay
     vis: np.ndarray    # (N, 33) visibility 0..1
     valid: np.ndarray  # (N,) True where a person was found
+    aspect: float = 1.0  # frame width / height, to measure distances in the image
 
 
 def read_frames(path, start: float | None = None, end: float | None = None):
@@ -64,12 +65,14 @@ def extract_pose(path, start=None, end=None, slowmo: float = 1.0, progress=None)
     )
     ts, world, image, vis, valid = [], [], [], [], []
     last_ms = -1
+    aspect = 1.0
     with vision.PoseLandmarker.create_from_options(options) as landmarker:
         for t, frame in read_frames(path, start, end):
             last_ms = max(int(t * 1000), last_ms + 1)
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), last_ms)
             found = bool(result.pose_world_landmarks)
+            aspect = frame.shape[1] / frame.shape[0]
             if found:
                 w, n = result.pose_world_landmarks[0], result.pose_landmarks[0]
                 world.append([[p.x, p.y, p.z] for p in w])
@@ -87,12 +90,13 @@ def extract_pose(path, start=None, end=None, slowmo: float = 1.0, progress=None)
         raise ValueError("No frames found in the selected time range.")
     ts = (np.asarray(ts) - ts[0]) / slowmo
     return PoseSequence(ts, np.asarray(world, float), np.asarray(image, float),
-                        np.asarray(vis, float), np.asarray(valid, bool))
+                        np.asarray(vis, float), np.asarray(valid, bool), aspect)
 
 
 def smooth(seq: PoseSequence, sigma: float = 0.04, max_gap: float = 0.25) -> PoseSequence:
     """Visibility-weighted Gaussian smoothing in time; also bridges short detection gaps."""
     world = seq.world.copy()
+    image = seq.image.copy()
     vis = seq.vis.copy()
     valid = seq.valid.copy()
     lo = np.searchsorted(seq.t, seq.t - max_gap, side="left")
@@ -108,7 +112,8 @@ def smooth(seq: PoseSequence, sigma: float = 0.04, max_gap: float = 0.25) -> Pos
             near = found.astype(float)
         weight = near[:, None] * np.maximum(seq.vis[a:b], 0.05)
         world[i] = np.einsum("ij,ijk->jk", weight, seq.world[a:b]) / weight.sum(0)[:, None]
+        image[i] = np.einsum("ij,ijk->jk", weight, seq.image[a:b]) / weight.sum(0)[:, None]
         if not seq.valid[i]:
             vis[i] = (near[:, None] * seq.vis[a:b]).sum(0) / near.sum()
             valid[i] = True
-    return replace(seq, world=world, vis=vis, valid=valid)
+    return replace(seq, world=world, image=image, vis=vis, valid=valid)

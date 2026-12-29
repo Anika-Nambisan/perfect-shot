@@ -1,41 +1,234 @@
-"""Synthetic labelled reps.
+"""Simulated shots: whole 3D joint trajectories with chosen flaws and tracking noise.
 
-The make probability below is an assumption we wrote down, not measured data:
-shots inside the optimal windows go in about 65% of the time, and the odds
-fall as measurements drift outside them.
+Every simulated shot goes through the same detector and feature code as real video.
+Labels come from a rule we wrote (see true_make_probability), not from real outcomes.
 """
+import hashlib
+import json
+from dataclasses import dataclass, replace
+from pathlib import Path
+
 import numpy as np
 
-from .metrics import METRIC_KEYS
+from .events import detect_reps
+from .metrics import FEATURE_KEYS, rep_metrics
+from .pose import PoseSequence
+from .sequence import rep_sequence
 
-WEIGHTS = {"elbow_release": 1.0, "knee_dip": 0.6, "alignment": 0.8, "release_height": 1.0, "dip_to_release": 0.6}
+ANGLES = ("front", "45", "90")
+CAMERA_DEG = {"front": 0.0, "45": 45.0, "90": 90.0}
+FPS = 30.0
+NOISE_M = 0.011          # landmark jitter; gives roughly 7 degrees of joint-angle error
+NOISE_CORRELATION = 0.7  # frame-to-frame correlation of real tracking jitter
+DEPTH_FACTOR = 1.8       # depth is the weakest axis of single-camera pose
 BEST_P, WORST_P = 0.65, 0.08
-LIMITS = {"elbow_release": (60, 180), "knee_dip": (50, 178), "alignment": (0, 70),
-          "release_height": (0.5, 2.8), "dip_to_release": (0.15, 1.6)}
+# How much each flaw lowers the simulated make odds. Assumptions, not findings.
+WEIGHTS = {"elbow_release": 1.0, "knee_dip": 0.6, "alignment": 0.8, "release_height": 1.0, "dip_to_release": 0.6,
+           "trajectory_angle": 0.8, "knee_lag": 0.6, "sway": 0.8, "shoulder_release": 0.6, "hitch": 0.8}
 
 
-def true_make_probability(x: np.ndarray, front: np.ndarray, baseline: dict) -> np.ndarray:
-    penalty = np.zeros(len(x))
-    for i, key in enumerate(METRIC_KEYS):
-        lows, highs = zip(baseline["windows"]["45"][key], baseline["windows"]["front"][key])
-        low = np.where(front, lows[1], lows[0])
-        high = np.where(front, highs[1], highs[0])
-        outside = np.maximum(low - x[:, i], 0) + np.maximum(x[:, i] - high, 0)
-        penalty += WEIGHTS[key] * (outside / baseline["metrics"][key]["tolerance"]) ** 2
-    return WORST_P + (BEST_P - WORST_P) * np.exp(-0.5 * penalty)
+@dataclass
+class Shot:
+    rise: float = 0.65           # dip-to-release, seconds
+    knee_dip: float = 108.0
+    knee_lag: float = 0.2        # peak leg drive to release, seconds
+    elbow_release: float = 170.0
+    set_elevation: float = 100.0  # upper arm, 0 = down, 180 = straight up
+    release_elevation: float = 140.0
+    twist: float = 5.0           # shoulders relative to hips, degrees
+    sway: float = 0.03           # sideways drift, torso lengths
+    hitch: float = 0.0           # 0..1, stall in the middle of the arm stroke
 
 
-def generate(baseline: dict, n: int = 20000, seed: int = 7):
-    """Returns (metrics (n,5), front flag (n,), made 0/1 (n,))."""
+def _step(u):
+    u = np.clip(u, 0, 1)
+    return u * u * (3 - 2 * u)
+
+
+def _track(t, keys):
+    out = np.full(len(t), keys[0][1], float)
+    for (t0, v0), (t1, v1) in zip(keys, keys[1:]):
+        inside = (t >= t0) & (t <= t1)
+        out[inside] = v0 + (v1 - v0) * _step((t[inside] - t0) / (t1 - t0))
+    out[t > keys[-1][0]] = keys[-1][1]
+    return out
+
+
+def _direction(elevation_deg):
+    """Unit vector in the sagittal plane; 0 = straight down, 180 = straight up."""
+    a = np.radians(elevation_deg)
+    return np.stack([np.zeros_like(a), np.cos(a), -np.sin(a)], axis=1)
+
+
+def _stroke_progress(u, hitch):
+    """0 -> 1 progress of the arm stroke. A hitch removes speed from the middle of it."""
+    grid = np.linspace(0, 1, 201)
+    speed = grid * (1 - grid) * (1 - 0.95 * hitch * np.exp(-(((grid - 0.55) / 0.17) ** 2)))
+    position = np.cumsum(speed)
+    return np.interp(u, grid, position / position[-1])
+
+
+def trajectory(shot: Shot, hand: str = "right", angle: str = "45", dip: float = 0.8) -> PoseSequence:
+    """Noise-free stick-figure shooter. The dip happens at `dip` seconds."""
+    release = dip + shot.rise
+    set_time = dip + 0.35 * shot.rise
+    t = np.arange(0, release + 0.6, 1 / FPS)
+    n = len(t)
+    legs_end = dip + max(2 * (shot.rise - shot.knee_lag), 0.15)
+    knee = _track(t, [(0, 175), (max(dip - 0.45, 0.05), 175), (dip, shot.knee_dip), (legs_end, 175)])
+    elbow = _track(t, [(0, 90), (dip - 0.5, 90), (dip, 75), (set_time, 65)])
+    arm = _track(t, [(0, 20), (dip - 0.5, 20), (dip, 30), (set_time, shot.set_elevation)])
+
+    stroke = t > set_time
+    progress = _stroke_progress((t[stroke] - set_time) / (release - set_time), shot.hitch)
+    elbow[stroke] = 65 + (shot.elbow_release - 65) * progress
+    arm[stroke] = shot.set_elevation + (shot.release_elevation - shot.set_elevation) * progress
+
+    w = np.zeros((n, 33, 3))
+    up = np.array([0.0, -1.0, 0.0])
+    w[:, 0] = 0.75 * up
+    bend = (180 - knee) / 2
+    turn = np.radians(shot.twist)
+    half_shoulders = 0.18 * np.array([np.cos(turn), 0.0, np.sin(turn)])
+    for side, sign, ids in (("left", 1, (11, 13, 15, 23, 25, 27)), ("right", -1, (12, 14, 16, 24, 26, 28))):
+        sh, el, wr, hip, kn, an = ids
+        shooting = side == hand
+        a = arm if shooting else np.full(n, 25.0)
+        e = elbow if shooting else np.full(n, 150.0)
+        w[:, sh] = 0.5 * up + sign * half_shoulders
+        w[:, hip] = [sign * 0.11, 0, 0]
+        w[:, kn] = w[:, hip] + 0.45 * _direction(bend)
+        w[:, an] = w[:, kn] + 0.43 * _direction(-bend)
+        w[:, el] = w[:, sh] + 0.30 * _direction(a)
+        w[:, wr] = w[:, el] + 0.27 * _direction(a + 180 - e)
+
+    # What the camera sees: a flat projection, plus the sideways drift that
+    # hip-centred 3D landmarks cannot contain.
+    yaw = np.radians(CAMERA_DEG[angle])
+    drift = shot.sway * 0.5 * _step((t - dip) / shot.rise)
+    across = w[..., 0] * np.cos(yaw) + w[..., 2] * np.sin(yaw) + (drift * np.cos(yaw))[:, None]
+    image = np.stack([0.5 + 0.3 * across, 0.55 + 0.3 * w[..., 1]], axis=-1)
+    return PoseSequence(t, w, image, np.ones((n, 33)), np.ones(n, bool))
+
+
+def _correlated(rng, shape, scale):
+    noise = rng.normal(0, scale, shape)
+    for i in range(1, shape[0]):
+        noise[i] = NOISE_CORRELATION * noise[i - 1] + np.sqrt(1 - NOISE_CORRELATION ** 2) * noise[i]
+    return noise
+
+
+def add_tracking_noise(seq: PoseSequence, angle: str, rng, level: float = 1.0) -> PoseSequence:
+    """Jitter like pose estimation: correlated in time, worst in depth, worse when visibility is low."""
+    yaw = np.radians(CAMERA_DEG[angle])
+    depth_axis = np.array([-np.sin(yaw), 0.0, np.cos(yaw)])
+    noise = _correlated(rng, seq.world.shape, NOISE_M * level)
+    noise += (DEPTH_FACTOR - 1) * (noise @ depth_axis)[..., None] * depth_axis
+    visibility = np.clip(1.05 - 0.2 * level + rng.normal(0, 0.03, seq.vis.shape), 0.05, 1.0)
+    image = seq.image + _correlated(rng, seq.image.shape, 0.0015 * level)
+    return replace(seq, world=seq.world + noise, image=image, vis=visibility)
+
+
+def _smooth_uniform(seq: PoseSequence, sigma: float = 0.04) -> PoseSequence:
+    """pose.smooth for evenly spaced frames with no gaps, without the per-frame loop."""
+    weight = np.exp(-0.5 * ((seq.t[:, None] - seq.t[None, :]) / sigma) ** 2)
+    weight /= weight.sum(1, keepdims=True)
+    smoothed = lambda a: np.tensordot(weight, a, axes=1)
+    return replace(seq, world=smoothed(seq.world), image=smoothed(seq.image))
+
+
+def measure(seq: PoseSequence, hand: str = "right"):
+    """(features, sequence) for the shot in a simulated clip, or None if it is not detected."""
+    seq = _smooth_uniform(seq)
+    reps, _ = detect_reps(seq, hand)
+    if not reps:
+        return None
+    return rep_metrics(seq, reps[0], hand), rep_sequence(seq, reps[0], hand)
+
+
+def random_shot(rng) -> Shot:
+    """A decent shot, then usually one or two of the failure modes layered on top."""
+    shot = Shot(
+        rise=rng.uniform(0.5, 0.75), knee_dip=rng.uniform(98, 118), knee_lag=rng.uniform(0.12, 0.25),
+        elbow_release=rng.uniform(163, 178), set_elevation=rng.uniform(90, 110),
+        release_elevation=rng.uniform(134, 152), twist=rng.uniform(0, 14), sway=rng.uniform(0, 0.09),
+        hitch=rng.uniform(0, 0.15),
+    )
+    flaws = {
+        "kinetic_hitch": lambda: (setattr(shot, "hitch", rng.uniform(0.5, 1.0)),
+                                  setattr(shot, "knee_lag", rng.uniform(0.3, 0.5)),
+                                  setattr(shot, "rise", rng.uniform(0.7, 0.95))),
+        "lateral_sway": lambda: setattr(shot, "sway", rng.uniform(0.2, 0.55)),
+        "flat_release": lambda: (setattr(shot, "release_elevation", rng.uniform(116, 128)),
+                                 setattr(shot, "set_elevation", rng.uniform(108, 122))),
+        "rushed": lambda: (setattr(shot, "rise", rng.uniform(0.28, 0.42)),
+                           setattr(shot, "knee_lag", rng.uniform(0.02, 0.1))),
+        "slow": lambda: setattr(shot, "rise", rng.uniform(0.9, 1.2)),
+        "low_elbow": lambda: setattr(shot, "elbow_release", rng.uniform(138, 152)),
+        "stiff_legs": lambda: setattr(shot, "knee_dip", rng.uniform(132, 160)),
+        "deep_dip": lambda: setattr(shot, "knee_dip", rng.uniform(70, 88)),
+        "twisted": lambda: setattr(shot, "twist", rng.uniform(28, 55)),
+    }
+    for name in rng.choice(list(flaws), size=rng.choice(3, p=[0.35, 0.45, 0.2]), replace=False):
+        flaws[name]()
+    return shot
+
+
+def true_make_probability(features: dict, baseline: dict) -> float:
+    """The written-down assumption: about 65% for clean form, falling toward 8% with flaws.
+
+    It depends on the shot, never on where the camera stood.
+    """
+    windows = {key: (baseline["windows"]["45"][key], info["tolerance"]) for key, info in baseline["metrics"].items()}
+    windows.update({key: (info["window"], info["tolerance"]) for key, info in baseline["mechanics"].items()})
+    penalty = sum(WEIGHTS[key] * (max(low - features[key], features[key] - high, 0) / tolerance) ** 2
+                  for key, ((low, high), tolerance) in windows.items())
+    return WORST_P + (BEST_P - WORST_P) * float(np.exp(-0.5 * penalty))
+
+
+def generate(baseline: dict, n: int = 16000, seed: int = 7) -> dict:
+    """Simulate n detected shots. Features are noisy; labels come from the noise-free shot."""
     rng = np.random.default_rng(seed)
-    front = rng.random(n) < 0.5
-    x = np.empty((n, len(METRIC_KEYS)))
-    for i, key in enumerate(METRIC_KEYS):
-        low, high = baseline["windows"]["45"][key]
-        tolerance = baseline["metrics"][key]["tolerance"]
-        # Mostly near-good form, with a broad share of clearly flawed reps.
-        near = rng.uniform(low - 0.5 * tolerance, high + 0.5 * tolerance, n)
-        wide = rng.uniform(low - 4 * tolerance, high + 4 * tolerance, n)
-        x[:, i] = np.clip(np.where(rng.random(n) < 0.7, near, wide), *LIMITS[key])
-    made = (rng.random(n) < true_make_probability(x, front, baseline)).astype(np.float32)
-    return x, front, made
+    features, sequences, angles, probability = [], [], [], []
+    attempts = 0
+    while len(features) < n:
+        attempts += 1
+        if attempts > 3 * n + 50:
+            raise RuntimeError("Simulator shots are not being detected")
+        shot, angle = random_shot(rng), ANGLES[rng.integers(3)]
+        clean = trajectory(shot, angle=angle)
+        truth = measure(clean)
+        noisy = measure(add_tracking_noise(clean, angle, rng, level=rng.uniform(0.5, 1.6)))
+        if truth is None or noisy is None:
+            continue
+        probability.append(true_make_probability(truth[0], baseline))
+        features.append([noisy[0][k] for k in FEATURE_KEYS])
+        sequences.append(noisy[1])
+        angles.append(ANGLES.index(angle))
+    probability = np.array(probability)
+    return {
+        "features": np.array(features, np.float32), "sequences": np.stack(sequences),
+        "angles": np.array(angles), "probability": probability,
+        "made": (rng.random(n) < probability).astype(np.float32), "attempts": attempts,
+    }
+
+
+def load_or_generate(baseline: dict, n: int, seed: int, cache_dir: Path | None = None) -> dict:
+    """generate(), cached on disk until the windows, size, seed or this code change."""
+    if cache_dir is None:
+        return generate(baseline, n, seed)
+    source = b"".join((Path(__file__).parent / name).read_bytes()
+                      for name in ("synthetic.py", "metrics.py", "events.py", "sequence.py", "geometry.py"))
+    key = json.dumps([baseline["windows"], baseline["mechanics"], baseline["metrics"], n, seed], sort_keys=True)
+    path = cache_dir / f"synthetic_{hashlib.sha1(source + key.encode()).hexdigest()[:12]}.npz"
+    if path.exists():
+        with np.load(path) as saved:
+            data = dict(saved)
+        data["attempts"] = int(data["attempts"])
+        return data
+    data = generate(baseline, n, seed)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp.npz")
+    np.savez_compressed(temp, **data)
+    temp.replace(path)
+    return data

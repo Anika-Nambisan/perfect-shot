@@ -1,4 +1,6 @@
-"""Small PyTorch MLP that predicts make probability from the five metrics and camera angle."""
+"""Ensemble of 1D-CNN + residual MLP networks that predicts make probability."""
+import copy
+import json
 from pathlib import Path
 
 import numpy as np
@@ -6,92 +8,264 @@ import torch
 from torch import nn
 
 from . import baseline as baselines
-from . import ingest, synthetic
-from .metrics import METRIC_KEYS
+from . import evaluate, realdata, synthetic
+from .baseline import ANGLES
+from .metrics import FEATURE_KEYS, METRIC_KEYS
+from .sequence import CHANNELS
 
-MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "make_model.pt"
-REAL_WEIGHT = 20.0  # one real rep counts as much as 20 synthetic ones
-
-
-def build_network() -> nn.Sequential:
-    return nn.Sequential(nn.Linear(6, 32), nn.ReLU(), nn.Linear(32, 16), nn.ReLU(), nn.Linear(16, 1))
-
-
-def features(metrics: list[dict], angles: list[str]) -> np.ndarray:
-    return np.array([[m[k] for k in METRIC_KEYS] + [float(a == "front")] for m, a in zip(metrics, angles)],
-                    dtype=np.float32)
-
-
-class MakeModel:
-    def __init__(self, network, mean, std, info):
-        self.network, self.mean, self.std, self.info = network.eval(), mean, std, info
-
-    def logit(self, x: torch.Tensor) -> torch.Tensor:
-        return self.network((x - self.mean) / self.std).squeeze(-1)
-
-    def predict(self, metrics: dict, angle: str) -> float:
-        with torch.no_grad():
-            x = torch.from_numpy(features([metrics], [angle]))
-            return float(torch.sigmoid(self.logit(x))[0])
-
-    def attribute(self, metrics: dict, reference: dict, angle: str, steps: int = 64) -> dict[str, float]:
-        """Integrated gradients from the ideal rep to this one. Negative = hurts the make odds."""
-        x = torch.from_numpy(features([metrics], [angle]))[0]
-        base = torch.from_numpy(features([reference], [angle]))[0]
-        alphas = ((torch.arange(steps) + 0.5) / steps)[:, None]
-        path = (base + alphas * (x - base)).requires_grad_(True)
-        self.logit(path).sum().backward()
-        attribution = (x - base) * path.grad.mean(0)
-        return {key: float(attribution[i]) for i, key in enumerate(METRIC_KEYS)}
+ROOT = Path(__file__).resolve().parent.parent
+MODEL_PATH = ROOT / "models" / "shot_model.pt"
+CACHE_DIR = ROOT / "data"
+REPORT_NAME = "eval_report.json"
+VERSION = 2
+MEMBERS = 3
+TAB_SIZE = len(FEATURE_KEYS) + len(ANGLES)
+SWAY = FEATURE_KEYS.index("sway")
+REAL_WEIGHT = 3.0       # on top of the small learning rate, during fine-tuning
+MIN_REAL_EVAL = 50      # fewer real shots than this cannot support a score
 
 
-def train(baseline=None, rows=None, samples=20000, epochs=40, seed=7, path: Path | None = MODEL_PATH) -> MakeModel:
-    baseline = baseline or baselines.load()
-    rows = ingest.load_dataset() if rows is None else rows
-    real = [r for r in rows if r["label"] in ("make", "miss")]
+class ShotNet(nn.Module):
+    def __init__(self, use_sequence: bool = True):
+        super().__init__()
+        self.use_sequence = use_sequence
+        if use_sequence:
+            self.conv = nn.Sequential(
+                nn.Conv1d(len(CHANNELS), 16, 5, padding=2), nn.GELU(),
+                nn.Conv1d(16, 32, 3, padding=1), nn.GELU(),
+                nn.AdaptiveAvgPool1d(3),  # early, middle and late thirds of the shot
+                nn.Flatten(),
+            )
+        self.tab = nn.Sequential(nn.Linear(TAB_SIZE, 32), nn.GELU())
+        joined = 32 + (96 if use_sequence else 0)
+        self.fuse = nn.Sequential(nn.Linear(joined, 64), nn.LayerNorm(64), nn.GELU(), nn.Dropout(0.2))
+        self.block = nn.Sequential(nn.Linear(64, 64), nn.GELU(), nn.Dropout(0.2), nn.Linear(64, 64))
+        self.head = nn.Sequential(nn.LayerNorm(64), nn.Linear(64, 1))
+
+    def forward(self, tab, seq):
+        parts = [self.tab(tab)] + ([self.conv(seq)] if self.use_sequence else [])
+        hidden = self.fuse(torch.cat(parts, dim=1))
+        return self.head(hidden + self.block(hidden)).squeeze(-1)
+
+
+def small_mlp() -> nn.Module:
+    """The previous model (five metrics + front flag), kept only for comparison."""
+    class Small(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.net = nn.Sequential(nn.Linear(6, 32), nn.ReLU(), nn.Linear(32, 16), nn.ReLU(), nn.Linear(16, 1))
+
+        def forward(self, tab, seq):
+            columns = list(range(len(METRIC_KEYS))) + [len(FEATURE_KEYS) + ANGLES.index("front")]
+            return self.net(tab[:, columns]).squeeze(-1)
+
+    return Small()
+
+
+def table(features: np.ndarray, angles: np.ndarray) -> np.ndarray:
+    """Summary features plus camera angle. Sway is blanked where the camera cannot see it."""
+    features = np.array(features, np.float32)
+    features[angles != ANGLES.index("front"), SWAY] = 0.0
+    return np.column_stack([features, np.eye(len(ANGLES), dtype=np.float32)[angles]])
+
+
+def _tensors(data: dict, stats: dict):
+    tab = (torch.from_numpy(table(data["features"], data["angles"])) - stats["tab_mean"]) / stats["tab_std"]
+    seq = (torch.from_numpy(np.array(data["sequences"], np.float32)) - stats["seq_mean"]) / stats["seq_std"]
+    return tab, seq
+
+
+def _fit(network, tab, seq, y, weights, epochs, lr, validation=None, seed=0):
     torch.manual_seed(seed)
-
-    x_syn, front, y_syn = synthetic.generate(baseline, samples, seed)
-    x = np.column_stack([x_syn, front]).astype(np.float32)
-    holdout = len(x) // 10
-    x_val, y_val = torch.from_numpy(x[:holdout]), torch.from_numpy(y_syn[:holdout])
-    x, y = x[holdout:], y_syn[holdout:]
-    weights = np.ones(len(x), np.float32)
-    if real:
-        x = np.concatenate([x, features([r["metrics"] for r in real], [r["angle"] for r in real])])
-        y = np.concatenate([y, np.array([r["label"] == "make" for r in real], np.float32)])
-        weights = np.concatenate([weights, np.full(len(real), REAL_WEIGHT, np.float32)])
-
-    x, y, weights = map(torch.from_numpy, (x, y, weights))
-    mean, std = x.mean(0), x.std(0).clamp_min(1e-6)
-    network = build_network()
-    model = MakeModel(network, mean, std, {})
-    optimiser = torch.optim.Adam(network.parameters(), lr=0.005, weight_decay=1e-4)
+    optimiser = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=0.02)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimiser, epochs)
     loss_fn = nn.BCEWithLogitsLoss(reduction="none")
-    network.train()
+    best, best_state = float("inf"), None
     for _ in range(epochs):
-        for batch in torch.randperm(len(x)).split(256):
+        network.train()
+        for batch in torch.randperm(len(y)).split(256):
             optimiser.zero_grad()
-            loss = (loss_fn(model.logit(x[batch]), y[batch]) * weights[batch]).sum() / weights[batch].sum()
-            loss.backward()
+            loss = loss_fn(network(tab[batch], seq[batch]), y[batch])
+            ((loss * weights[batch]).sum() / weights[batch].sum()).backward()
             optimiser.step()
-    network.eval()
+        schedule.step()
+        if validation:
+            network.eval()
+            with torch.no_grad():
+                score = float(loss_fn(network(validation[0], validation[1]), validation[2]).mean())
+            if score < best:
+                best, best_state = score, copy.deepcopy(network.state_dict())
+    if best_state:
+        network.load_state_dict(best_state)
+    return network.eval()
+
+
+class Ensemble:
+    def __init__(self, members, stats, temperature, references, info):
+        self.members = [m.eval() for m in members]
+        self.stats, self.temperature, self.references, self.info = stats, temperature, references, info
+
+    def _logits(self, tab, seq):
+        return torch.stack([m(tab, seq) for m in self.members])
+
+    def predict_batch(self, data: dict):
+        """(probability, disagreement between members), each of shape (n,)."""
+        with torch.no_grad():
+            p = torch.sigmoid(self._logits(*_tensors(data, self.stats)) / self.temperature)
+        return p.mean(0).numpy(), p.std(0, unbiased=False).numpy()
+
+    @staticmethod
+    def _one(features: dict, sequence: np.ndarray, angle: str) -> dict:
+        return {"features": np.array([[features[k] for k in FEATURE_KEYS]], np.float32),
+                "sequences": sequence[None], "angles": np.array([ANGLES.index(angle)])}
+
+    def predict(self, features: dict, sequence: np.ndarray, angle: str) -> tuple[float, float]:
+        p, spread = self.predict_batch(self._one(features, sequence, angle))
+        return float(p[0]), float(spread[0])
+
+    def attribute(self, features: dict, sequence: np.ndarray, angle: str, steps: int = 32):
+        """Integrated gradients from the ideal rep to this one. Negative = hurts the make odds.
+
+        Returns ({feature: value}, {sequence channel: value}).
+        """
+        tab, seq = _tensors(self._one(features, sequence, angle), self.stats)
+        base_tab, base_seq = _tensors(self._one(*self.references[angle], angle), self.stats)
+        alpha = (torch.arange(steps) + 0.5) / steps
+        path_tab = (base_tab + alpha[:, None] * (tab - base_tab)).requires_grad_(True)
+        path_seq = (base_seq + alpha[:, None, None] * (seq - base_seq)).requires_grad_(True)
+        output = (self._logits(path_tab, path_seq) / self.temperature).mean(0).sum()
+        grad_tab, grad_seq = torch.autograd.grad(output, (path_tab, path_seq))
+        by_feature = ((tab - base_tab) * grad_tab.mean(0))[0]
+        by_channel = ((seq - base_seq) * grad_seq.mean(0))[0].sum(1)
+        return ({key: float(by_feature[i]) for i, key in enumerate(FEATURE_KEYS)},
+                {key: float(by_channel[i]) for i, key in enumerate(CHANNELS)})
+
+
+def _references() -> dict:
+    """An ideal simulated rep per camera angle: the starting point for attribution."""
+    return {angle: synthetic.measure(synthetic.trajectory(synthetic.Shot(), angle=angle)) for angle in ANGLES}
+
+
+def _take(data: dict, index) -> dict:
+    return {key: value[index] for key, value in data.items() if isinstance(value, np.ndarray)}
+
+
+def _join(a: dict, b: dict) -> dict:
+    return {key: np.concatenate([a[key], b[key]]) for key in ("features", "sequences", "angles", "made")}
+
+
+def fine_tune(members, stats, real: dict, replay: dict, epochs: int = 20, seed: int = 0):
+    """Nudge copies of the members towards real outcomes, mixed with synthetic reps so they keep the basics."""
+    rng = np.random.default_rng(seed)
+    count = min(len(replay["made"]), max(4 * len(real["made"]), 512))
+    data = _join(real, _take(replay, rng.choice(len(replay["made"]), count, replace=False)))
+    visibility = real["features"][:, FEATURE_KEYS.index("visibility")]
+    weights = torch.from_numpy(np.concatenate([REAL_WEIGHT * visibility, np.ones(count)]).astype(np.float32))
+    tab, seq = _tensors(data, stats)
+    y = torch.from_numpy(data["made"])
+    return [_fit(copy.deepcopy(m), tab, seq, y, weights, epochs, 3e-4, seed=seed + i)
+            for i, m in enumerate(members)]
+
+
+def _evaluate_real(members, stats, temperature, real: dict | None, replay: dict) -> dict:
+    """Cross-validation that never tests on a clip it trained on."""
+    n = 0 if real is None else len(real["made"])
+    sources = 0 if real is None else len(np.unique(real["source"]))
+    if n < MIN_REAL_EVAL or sources < 2 or len(np.unique(real["made"])) < 2:
+        return {"status": f"not enough real data: need {MIN_REAL_EVAL}+ shots from 2+ clips with makes and misses",
+                "shots": n, "clips": sources}
+    folds = min(5, sources)
+    fold_of = real["source"] % folds
+    predicted = np.zeros(n)
+    for fold in range(folds):
+        tuned = fine_tune(members, stats, _take(real, fold_of != fold), replay, seed=fold)
+        model = Ensemble(tuned, stats, temperature, {}, {})
+        predicted[fold_of == fold] = model.predict_batch(_take(real, fold_of == fold))[0]
+    return {"status": f"{folds}-fold, grouped by clip", "clips": sources, **evaluate.report(real["made"], predicted)}
+
+
+def _temperature(logits: torch.Tensor, y: torch.Tensor) -> float:
+    """The single divisor that makes validation probabilities best calibrated."""
+    candidates = np.linspace(0.5, 3.0, 101)
+    losses = [float(nn.functional.binary_cross_entropy(torch.sigmoid(logits / t).mean(0), y)) for t in candidates]
+    return float(candidates[int(np.argmin(losses))])
+
+
+def train(baseline=None, real: dict | None = None, use_real: bool = True, samples: int = 16000, epochs: int = 25,
+          seed: int = 7, path: Path | None = MODEL_PATH, compare: bool = True,
+          cache_dir: Path | None = CACHE_DIR) -> Ensemble:
+    """Pre-train on simulated shots, evaluate, then fine-tune on any real ones."""
+    baseline = baseline or baselines.load()
+    if real is None and use_real:
+        real = realdata.load()
+    data = synthetic.load_or_generate(baseline, samples, seed, cache_dir)
+    cut_train, cut_val = int(0.7 * samples), int(0.85 * samples)
+    train_set = _take(data, slice(0, cut_train))
+    val_set = _take(data, slice(cut_train, cut_val))
+    test_set = _take(data, slice(cut_val, None))
+
+    tab = table(train_set["features"], train_set["angles"])
+    sequences = torch.from_numpy(train_set["sequences"])
+    stats = {
+        "tab_mean": torch.from_numpy(tab.mean(0)), "tab_std": torch.from_numpy(tab.std(0)).clamp_min(1e-3),
+        "seq_mean": sequences.mean((0, 2), keepdim=True)[0],
+        "seq_std": sequences.std((0, 2), keepdim=True)[0].clamp_min(1e-3),
+    }
+    fit_tab, fit_seq = _tensors(train_set, stats)
+    val_tab, val_seq = _tensors(val_set, stats)
+    y = torch.from_numpy(train_set["made"])
+    val = (val_tab, val_seq, torch.from_numpy(val_set["made"]))
+
+    def build(factory, offset):
+        torch.manual_seed(seed + offset)
+        return _fit(factory(), fit_tab, fit_seq, y, torch.ones(len(y)), epochs, 3e-3, val, seed + offset)
+
+    members = [build(ShotNet, i) for i in range(MEMBERS)]
     with torch.no_grad():
-        val_loss = float(nn.functional.binary_cross_entropy_with_logits(model.logit(x_val), y_val))
-    model.info = {"synthetic_reps": len(x_syn), "real_makes": sum(r["label"] == "make" for r in real),
-                  "real_misses": sum(r["label"] == "miss" for r in real), "holdout_loss": round(val_loss, 4)}
+        temperature = _temperature(torch.stack([m(val_tab, val_seq) for m in members]), val[2])
+    references = _references()
+    ensemble = Ensemble(members, stats, temperature, references, {})
+
+    report = {"note": "Synthetic scores measure how well the simulator's rule was learned, not real accuracy.",
+              "synthetic_test": {"ensemble": evaluate.report(test_set["made"], ensemble.predict_batch(test_set)[0])}}
+    if compare:
+        results = report["synthetic_test"]
+        for name, factory in (("previous_small_mlp", small_mlp), ("without_sequence", lambda: ShotNet(False))):
+            other = Ensemble([build(factory, 0)], stats, 1.0, references, {})
+            results[name] = evaluate.report(test_set["made"], other.predict_batch(test_set)[0])
+        results["simulator_ceiling"] = evaluate.report(test_set["made"], test_set["probability"])
+        results["always_miss_accuracy"] = round(float(1 - test_set["made"].mean()), 4)
+
+    report["real"] = _evaluate_real(members, stats, temperature, real, train_set)
+    if real is not None:
+        ensemble = Ensemble(fine_tune(members, stats, real, train_set), stats, temperature, references, {})
+    makes = 0 if real is None else int(real["made"].sum())
+    ensemble.info = {"synthetic_reps": cut_train, "real_makes": makes,
+                     "real_misses": 0 if real is None else len(real["made"]) - makes}
+    report["training"] = {**ensemble.info, "members": MEMBERS, "temperature": round(temperature, 3),
+                          "parameters_per_member": sum(p.numel() for p in members[0].parameters())}
+
     if path:
         path.parent.mkdir(parents=True, exist_ok=True)
         temp = path.with_suffix(".tmp")
-        torch.save({"state": network.state_dict(), "mean": mean, "std": std, "info": model.info}, temp)
+        torch.save({"version": VERSION, "members": [m.state_dict() for m in ensemble.members], "stats": stats,
+                    "temperature": temperature, "info": ensemble.info,
+                    "references": {a: (f, torch.from_numpy(s)) for a, (f, s) in references.items()}}, temp)
         temp.replace(path)
-    return model
+        (path.parent / REPORT_NAME).write_text(json.dumps(report, indent=2) + "\n")
+    ensemble.report = report
+    return ensemble
 
 
-def load_or_train(path: Path = MODEL_PATH) -> MakeModel:
-    if not path.exists():
-        return train(path=path)
-    saved = torch.load(path, weights_only=True)
-    network = build_network()
-    network.load_state_dict(saved["state"])
-    return MakeModel(network, saved["mean"], saved["std"], saved["info"])
+def load_or_train(path: Path = MODEL_PATH) -> Ensemble:
+    if path.exists():
+        saved = torch.load(path, weights_only=True)
+        if saved.get("version") == VERSION:
+            members = []
+            for state in saved["members"]:
+                network = ShotNet()
+                network.load_state_dict(state)
+                members.append(network)
+            references = {a: (f, s.numpy()) for a, (f, s) in saved["references"].items()}
+            return Ensemble(members, saved["stats"], saved["temperature"], references, saved["info"])
+    return train(path=path)

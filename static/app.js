@@ -48,12 +48,18 @@ function element(tag, className, text) {
   return node;
 }
 
-const format = (value, unit) => unit === "deg" ? `${Math.round(value)}°` : unit === "s" ? `${value.toFixed(2)}s` : `${value.toFixed(2)}×`;
+const format = (value, unit) => unit === "deg" ? `${Math.round(value)}°` : unit === "s" ? `${value.toFixed(2)}s`
+  : unit === "score" ? value.toFixed(2) : `${value.toFixed(2)}×`;
 
 function showMetrics(rep) {
   const box = $("metrics");
   box.replaceChildren(element("h2", "label", `Rep ${rep.number} measurements`));
-  for (const [key, m] of Object.entries(rep.metrics)) {
+  const rows = [...Object.entries(rep.metrics), ["mechanics"], ...Object.entries(rep.mechanics)];
+  for (const [key, m] of rows) {
+    if (!m) {
+      box.append(element("h2", "label pt-3", "Shot mechanics"));
+      continue;
+    }
     const row = element("div", "flex items-start justify-between gap-3 border-t border-neutral-800 pt-2");
     const left = element("div", "");
     const shaky = result.angle === "front" && (key === "elbow_release" || key === "knee_dip");
@@ -94,6 +100,8 @@ function show(data) {
   const summary = data.summary;
   $("make").textContent = `${reps ? summary.make_probability : first.make_probability}%`;
   $("similarity").textContent = reps ? summary.similarity : first.similarity;
+  const spread = reps ? Math.round(data.reps.reduce((sum, r) => sum + r.uncertainty, 0) / data.reps.length) : first.uncertainty;
+  $("spread").textContent = `±${spread} model disagreement`;
   if (reps) {
     $("fixlabel").textContent = "#1 recurring flaw";
     $("fixtext").textContent = summary.recurring
