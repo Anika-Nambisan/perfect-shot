@@ -1,6 +1,8 @@
 @import "tailwindcss";
 @source "./index.html";
-@source "./app.js";
+@source "./app.mjs";
+@source "./settings.mjs";
+@source "./live/live.mjs";
 
 @layer components {
   .card { @apply rounded-2xl border border-neutral-700 bg-neutral-900 p-4; }
@@ -12,4 +14,15 @@
   .seg button { @apply min-h-11 min-w-16 rounded-lg px-3 text-sm font-bold text-neutral-300; }
   .seg button[aria-pressed="true"] { @apply bg-white text-black; }
   .seg-wide button { @apply flex-1; }
+  .seg-stack { @apply flex-col; }
+  .banner { @apply pointer-events-none absolute inset-x-4 top-1/2 -translate-y-1/2 rounded-3xl bg-black/75 p-4 text-center font-black break-words; font-size: 13vw; line-height: 1.1; }
+  .flash { @apply fixed inset-0 z-20 flex flex-col items-center justify-center gap-4 p-4 text-center font-black; }
+  .flash.hidden { display: none; }
+  .flash-green { @apply bg-green-500 text-black; }
+  .flash-amber { @apply bg-amber-400 text-black; }
+  .flash-red { @apply bg-red-600 text-white; }
+  .flash-grey { @apply bg-neutral-700 text-white; }
+  .flash-big { font-size: min(22vw, 18vh); line-height: 1; }
+  .flash-medium { font-size: min(13vw, 10vh); line-height: 1.05; }
+  .flash-small { font-size: min(8vw, 6vh); line-height: 1.15; }
 }

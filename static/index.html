@@ -18,21 +18,32 @@
     <h2 class="label">Quick setup</h2>
     <div class="grid grid-cols-[1fr_auto] items-center gap-3">
       <span>Shooting hand</span><div class="seg" data-setting="hand"><button data-value="left">Left</button><button data-value="right">Right</button></div>
-      <span>Camera angle</span><div class="seg" data-setting="angle"><button data-value="front">Front</button><button data-value="45">45°</button></div>
       <span>Audio coach</span><div class="seg" data-setting="audio"><button data-value="on">On</button><button data-value="off">Off</button></div>
+      <span class="col-span-2">Camera angle</span>
+      <div class="seg seg-stack col-span-2" data-setting="angle">
+        <button data-value="90">90° Side (Rim + Make Tracking)</button>
+        <button data-value="45">45° Water Bottle (Form Only)</button>
+        <button data-value="front">Front Hoop Base (Form Only)</button>
+      </div>
     </div>
   </section>
 
   <div class="seg seg-wide" data-setting="mode">
-    <button data-value="slump">Slump-Buster</button><button data-value="reps">Rep-Counter</button>
+    <button data-value="reps">Rep-Counter</button><button data-value="slump">Slump-Buster</button>
   </div>
+
+  <section id="livepanel" class="card flex flex-col gap-3">
+    <p class="text-sm text-neutral-300">Live practice. Stand the phone upright with the selfie camera facing you, tap Start, and walk back.</p>
+    <p id="anglehint" class="text-sm text-neutral-300"></p>
+    <h2 class="label">Target reps</h2>
+    <div class="seg seg-wide" data-setting="target"><button data-value="10">10</button><button data-value="25">25</button><button data-value="50">50</button><button data-value="0">Open-Ended</button></div>
+    <button id="start" class="primary text-2xl">Start</button>
+    <p id="livestatus" role="status" class="text-center text-sm font-semibold text-orange-400"></p>
+  </section>
+  <section id="summary" class="card hidden flex-col gap-2"></section>
 
   <form id="form" class="card flex flex-col gap-3">
     <p id="hint" class="text-sm text-neutral-300"></p>
-    <div id="goal" class="flex flex-col gap-2">
-      <h2 class="label">Target reps</h2>
-      <div class="seg seg-wide" data-setting="target"><button type="button" data-value="10">10</button><button type="button" data-value="25">25</button><button type="button" data-value="50">50</button><button type="button" data-value="0">Open</button></div>
-    </div>
     <label class="label" for="file">Video from your phone</label>
     <input id="file" name="file" type="file" accept="video/*" class="field file:mr-3 file:rounded-lg file:border-0 file:bg-white file:px-3 file:py-1 file:font-bold file:text-black">
     <div id="youtube" class="flex flex-col gap-2">
@@ -54,7 +65,6 @@
       <div><div id="make" class="stat text-orange-500"></div><div class="label">Make probability</div><div id="spread" class="text-xs text-neutral-400"></div></div>
       <div><div id="similarity" class="stat"></div><div class="label">Baseline similarity</div></div>
     </div>
-    <div id="counter" class="card hidden text-center"><div id="count" class="stat text-7xl"></div><div id="goaltext" class="label"></div></div>
     <video id="video" class="w-full rounded-2xl border border-neutral-700" controls muted playsinline preload="auto"></video>
     <button id="play" class="primary"></button>
     <div id="fix" class="card border-orange-500"><h2 class="label" id="fixlabel"></h2><p id="fixtext" class="text-xl font-bold"></p></div>
@@ -64,6 +74,16 @@
     <p id="disclaimer" class="text-xs text-neutral-400"></p>
   </section>
 </main>
-<script src="app.js"></script>
+<div id="court" class="fixed inset-0 z-10 hidden bg-black">
+  <video id="camera" class="hidden" muted playsinline></video>
+  <canvas id="stage" class="h-full w-full touch-none object-contain"></canvas>
+  <div id="banner" class="banner hidden"></div>
+  <div class="absolute inset-x-0 top-0 flex items-start justify-between gap-3 p-3">
+    <div class="rounded-2xl bg-black/70 px-4 py-2"><div id="livecount" class="stat"></div><div id="livemakes" class="text-sm font-bold"></div><div id="livefps" class="text-xs text-neutral-400"></div></div>
+    <button id="stop" class="min-h-14 rounded-2xl bg-white px-6 text-lg font-black text-black">Stop</button>
+  </div>
+</div>
+<div id="flash" class="flash hidden" role="alert"></div>
+<script type="module" src="app.mjs"></script>
 </body>
 </html>

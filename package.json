@@ -1,5 +1,13 @@
 {
   "private": true,
-  "scripts": { "css": "tailwindcss -i static/tailwind.css -o static/app.css --minify" },
-  "devDependencies": { "@tailwindcss/cli": "^4", "tailwindcss": "^4" }
+  "scripts": {
+    "css": "tailwindcss -i static/tailwind.css -o static/app.css --minify"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4",
+    "tailwindcss": "^4"
+  },
+  "dependencies": {
+    "@mediapipe/tasks-vision": "^1.5.0"
+  }
 }

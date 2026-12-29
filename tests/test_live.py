@@ -1,0 +1,139 @@
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from app.events import detect
+from tests.synth import make_shots
+
+RUNNER = Path(__file__).parent / "run_detector.mjs"
+
+
+def frames(seq):
+    return [{"t": float(t), "valid": bool(ok), "world": w.tolist(), "image": i.tolist(), "vis": v.tolist()}
+            for t, ok, w, i, v in zip(seq.t, seq.valid, seq.world, seq.image, seq.vis)]
+
+
+def live(seq, hand="right"):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    out = subprocess.run([node, str(RUNNER)], input=json.dumps({"hand": hand, "frames": frames(seq)}),
+                         capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)
+
+
+@pytest.mark.parametrize("kwargs,hand", [
+    (dict(dips=(1.5, 5.0, 8.5)), "right"),
+    (dict(dips=(1.5,), hand="left", fps=60), "left"),
+    (dict(dips=(1.5, 3.5)), "right"),                  # cooldown
+    (dict(dips=(1.5,), release_elbow=110), "right"),   # arm never extends
+    (dict(dips=(1.5, 5.0), noise=0.012, seed=3), "right"),
+    (dict(dips=(1.5, 5.0), noise=0.012, seed=8, fps=20), "right"),
+])
+def test_matches_python_detector(kwargs, hand):
+    seq = make_shots(**kwargs)
+    _, reps, _ = detect(seq, hand)
+    events = [e for e in live(seq, hand) if e["status"] == "rep"]
+    assert len(events) == len(reps)
+    for event, rep in zip(events, reps):
+        for name in ("Dip", "Set", "Release"):
+            assert event[f"t{name}"] == pytest.approx(getattr(rep, f"t_{name.lower()}"), abs=0.051)
+        assert event["delay"] < 0.7  # the flash follows the shot quickly
+
+
+def test_rejects_hidden_feet_once():
+    seq = make_shots(dips=(1.5,))
+    seq.vis[:, [27, 28]] = 0.1
+    events = live(seq)
+    assert [e["status"] for e in events] == ["rejected"] and "feet" in events[0]["reason"]
+
+
+# ---- server side -------------------------------------------------------------------------------
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app import main, realdata  # noqa: E402
+
+client = TestClient(main.app)
+
+
+@pytest.fixture
+def server(monkeypatch, ensemble, tmp_path):
+    monkeypatch.setattr(main, "current_model", lambda: ensemble)
+    monkeypatch.setattr(realdata, "_path", lambda key, folder: tmp_path / f"{key[5:]}.npz")
+    return tmp_path
+
+
+def payload(angle="90", session="abcdef0123", **changes):
+    seq = make_shots(dips=(1.5,), release_elbow=140)
+    event = live(seq)[0]
+    start = next(i for i, t in enumerate(seq.t) if t >= event["tDip"] - 0.6 - 1e-9)
+    body = {"session_id": session, "hand": "right", "angle": angle, "aspect": 0.5625,
+            "frames": frames(seq)[start:start + event["frames"]],
+            **{k: event[k] for k in ("dip", "set_point", "release")}}
+    return {**body, **changes}
+
+
+def test_browser_shot_is_scored(server):
+    first = client.post("/api/score-rep", json=payload()).json()
+    assert first["rep_id"] == 0 and first["fix"]["metric"] == "elbow_release"
+    assert 0 <= first["similarity"] <= 100 and first["recurring"]["count"] == 1
+    assert client.post("/api/score-rep", json=payload()).json()["rep_id"] == 1
+    assert client.get("/api/warmup").json()["synthetic_reps"] > 0
+
+
+def test_make_and_miss_are_saved_for_training_and_can_be_corrected(server):
+    for _ in range(2):
+        client.post("/api/score-rep", json=payload(session="11111111"))
+    result = lambda rep, value: client.post("/api/rep-result",
+                                            json={"session_id": "11111111", "rep_id": rep, "result": value})
+    assert result(0, "make").json() == {"saved": 1}
+    assert result(1, "miss").json() == {"saved": 2}
+    assert result(1, "make").json() == {"saved": 2}
+    with __import__("numpy").load(server / "11111111.npz") as saved:
+        assert list(saved["made"]) == [1, 1] and saved["sequences"].shape == (2, 6, 24)
+    result(0, "unknown")
+    assert result(1, "unknown").json() == {"saved": 0} and not (server / "11111111.npz").exists()
+    assert result(9, "make").status_code == 404
+
+
+def test_makes_only_from_the_side(server):
+    client.post("/api/score-rep", json=payload(angle="45", session="22222222"))
+    body = {"session_id": "22222222", "rep_id": 0, "result": "make"}
+    assert client.post("/api/rep-result", json=body).status_code == 409
+
+
+@pytest.mark.parametrize("changes", [{"release": 999}, {"session_id": "../etc"}, {"angle": "30"}, {"frames": []}])
+def test_bad_shots_are_refused(server, changes):
+    assert client.post("/api/score-rep", json=payload(**changes)).status_code == 422
+
+
+def test_make_tracker_logic():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    result = subprocess.run([node, "--test", str(RUNNER.parent / "rim.test.mjs")], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout[-2000:]
+
+
+@pytest.mark.parametrize("fps", [20, 30, 60])
+def test_shot_with_no_knee_bend_is_still_scored(server, fps):
+    """The legs never load (knees narrowest as they leave the ground), so there is no real dip."""
+    seq = make_shots(dips=(1.5,), dip_knee=175, fps=fps)
+    release = int((seq.t <= 2.15).sum())
+    for hip, knee, ankle in ((23, 25, 27), (24, 26, 28)):  # tuck the legs just as the ball goes
+        seq.world[release:release + 8, ankle, 2] += 0.08
+    events = live(seq)
+    assert [e["status"] for e in events] == ["rep"]
+    event = events[0]
+    assert 0 <= event["dip"] <= event["set_point"] <= event["release"] and event["dip"] < event["release"]
+    _, reps, _ = detect(seq)
+    assert len(reps) == 1 and reps[0].t_release - reps[0].t_dip >= 0.149
+    start = next(i for i, t in enumerate(seq.t) if t >= event["tDip"] - 0.6 - 1e-9)
+    body = {"session_id": "33333333", "hand": "right", "angle": "45", "aspect": 0.5625,
+            "frames": frames(seq)[start:start + event["frames"]],
+            **{k: event[k] for k in ("dip", "set_point", "release")}}
+    assert client.post("/api/score-rep", json=body).status_code == 200

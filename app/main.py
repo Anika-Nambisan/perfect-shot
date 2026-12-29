@@ -14,8 +14,12 @@ from fastapi.staticfiles import StaticFiles
 
 from . import ingest, model as models, pipeline
 from .baseline import ANGLES
+from .live import build_router
+from .pose import MODEL_PATH as POSE_MODEL
 
-STATIC = Path(__file__).resolve().parent.parent / "static"
+ROOT = Path(__file__).resolve().parent.parent
+STATIC = ROOT / "static"
+VISION = ROOT / "node_modules" / "@mediapipe" / "tasks-vision"  # browser pose library
 MAX_UPLOAD = 500 * 1024 * 1024
 MAX_JOBS_KEPT = 8
 MAX_PENDING = 4
@@ -26,15 +30,17 @@ jobs: "OrderedDict[str, dict]" = OrderedDict()
 jobs_lock = threading.Lock()
 worker = ThreadPoolExecutor(max_workers=1)  # pose estimation is CPU-bound
 _model = {"stamp": None, "value": None}
+_model_lock = threading.Lock()
 
 
 def current_model():
     """Reload if a training run has written a newer file."""
     path = models.MODEL_PATH
-    if _model["value"] is None or (path.exists() and path.stat().st_mtime != _model["stamp"]):
-        _model["value"] = models.load_or_train()
-        _model["stamp"] = path.stat().st_mtime if path.exists() else None
-    return _model["value"]
+    with _model_lock:
+        if _model["value"] is None or (path.exists() and path.stat().st_mtime != _model["stamp"]):
+            _model["value"] = models.load_or_train()
+            _model["stamp"] = path.stat().st_mtime if path.exists() else None
+        return _model["value"]
 
 
 def run_job(job_id: str, source: str, options: dict) -> None:
@@ -129,4 +135,13 @@ def job_video(job_id: str):
     return FileResponse(path, media_type="video/mp4")
 
 
+@app.get("/models/pose.task")
+def pose_model():
+    if not POSE_MODEL.exists():
+        raise HTTPException(404, "Pose model missing; see README")
+    return FileResponse(POSE_MODEL, media_type="application/octet-stream")
+
+
+app.include_router(build_router(lambda: current_model()))
+app.mount("/vendor/tasks-vision", StaticFiles(directory=VISION, check_dir=False), name="vision")
 app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
