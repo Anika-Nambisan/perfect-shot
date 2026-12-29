@@ -4,7 +4,7 @@
 video or YouTube link
   -> 3D pose per frame        app/pose.py      (MediaPipe)
   -> dip, set point, release  app/events.py
-  -> five measurements        app/metrics.py
+  -> measurements + sequence  app/metrics.py, app/sequence.py
   -> compare with baseline    app/baseline.py  (config/baseline_standards.json)
   -> make %, #1 fix           app/model.py, app/coach.py  (PyTorch)
   -> skeleton video + UI      app/overlay.py, app/main.py, static/
@@ -61,8 +61,31 @@ A shot is skipped, with a reason shown, if the arm or legs were hidden or the cl
 | Release height | Wrist height above the hips ÷ torso length |
 | Dip-to-release time | Seconds, corrected for slow motion |
 
+### Shot mechanics
+
+| Feature | Definition |
+|---|---|
+| Wrist path into release | Angle above horizontal of the line from the wrist 0.2 s before release to the wrist at release. This is the wrist, not the ball |
+| Peak elbow / knee speed | Fastest straightening, in degrees per second |
+| Leg drive to release | Time from the knees being halfway straight (where a smooth drive is fastest) to release |
+| Sideways drift | Largest horizontal movement of the trunk in the picture, in torso lengths. Front view and a still camera only |
+| Elbow lift at release | Angle between trunk and upper arm |
+| Arm hitch | How far elbow speed drops and recovers during the stroke: 0 is one push |
+| Visibility | Average MediaPipe confidence in the joints used |
+
+Two choices came from testing under simulated noise. Using the single fastest knee frame was about three times
+noisier than the halfway point, and a frame-to-frame wrist velocity swung about ±30°. Drift is measured in the 2D
+picture because the 3D points are centred on the hips, so they cannot move sideways. The arm hitch score remains
+noisy.
+
+### The motion sequence
+From dip to release, six signals (elbow, knee, hip and shoulder angles, wrist height, arm visibility) are resampled
+to 24 evenly spaced steps: a 6 × 24 grid describing the shape of the motion. Its duration is kept separately.
+
 ## The baseline
-`config/baseline_standards.json` holds a target window per metric, separately for Front and 45°.
+`config/baseline_standards.json` holds a target window per metric, separately for Front, 45° and 90° side.
+(The app's screen offers Front and 45°; 90° is ready for live camera mode.) Shot mechanics have their own windows,
+all coaching conventions, which drive coaching cues but not the similarity score.
 
 **These are mostly not scientific optima.** Only the knee window comes from a study: Cabarkapa et al. (2022),
 *Sports* 10(1):2, reported mean knee angles of about 104-110° (SD about 11°) in 29 recreational male players, and
@@ -79,34 +102,77 @@ blended with the original: `weight = n / (n + 10)`. One rep moves a window 9% of
 ## The neural network
 
 ```
-6 inputs -> Linear(32) -> ReLU -> Linear(16) -> ReLU -> Linear(1) -> sigmoid = make probability
+6 x 24 sequence -> Conv1d(16, width 5) -> GELU -> Conv1d(32, width 3) -> GELU -> pool into thirds (96) --+
+16 summary inputs -> Linear(32) -> GELU ---------------------------------------------------------------+-> 128
+128 -> Linear(64) -> LayerNorm -> GELU -> Dropout -> residual block (64-64) -> LayerNorm -> Linear(1) -> sigmoid
 ```
-* **Inputs:** the five metrics plus a front/45° flag, each shifted and scaled to mean 0, spread 1.
-* **Linear layer:** each neuron is a weighted sum of its inputs plus a bias.
-* **ReLU:** replaces negatives with zero. This lets the network learn "too little *and* too much are both bad".
-* **Sigmoid:** squashes the final number into 0-1.
-* **Size:** 224 + 528 + 17 = 769 learned numbers.
-* **Training:** binary cross-entropy loss, Adam optimiser, 40 passes, batches of 256, small weight decay.
+* **Inputs:** 13 measurements plus three camera-angle flags, each scaled to mean 0, spread 1.
+* **1D convolution:** a small filter slid along time, so it responds to a local pattern (a stall, a jerk) wherever
+  it happens. Pooling into thirds keeps whether it was early or late.
+* **GELU:** a smooth version of "keep positives, drop negatives".
+* **LayerNorm** keeps the numbers in a steady range. **Dropout** switches off 20% of units while training so the
+  network cannot lean on any one. A **residual block** adds its output to its input, so it only learns a correction.
+* **Size:** 19,505 learned numbers per network.
+* **Ensemble:** three networks with different random starts. Make % is their average; "model disagreement" is how far
+  apart they are. It is not a confidence interval about your real shooting.
+* **Calibration:** one "temperature" divides the outputs, chosen so that probabilities match simulated outcomes.
+* **Speed:** scoring one shot, including attribution, takes about 4 ms on an Apple M3.
 
 ### Training data, and what "make %" means
-There is no public dataset of these metrics with outcomes, so `app/synthetic.py` invents 20,000 reps using a rule we
-chose: about 65% make inside every window, falling toward 8% as metrics drift outside. **Until real clips are added,
-the network has only learned that rule.** Its output is a form score shaped like a probability, not a measured
-chance of scoring. Real `make`/`miss` reps count 20 times a synthetic one, and the UI shows how many it has.
+There is no public dataset of these measurements with outcomes. `app/synthetic.py` simulates whole 3D joint
+trajectories with failure modes (arm hitch with late legs, sideways sway, flat release, rushed or slow timing, low
+elbow extension, stiff or deep legs, twisted shoulders), adds frame-correlated jitter of roughly 7° (worst in depth),
+and runs them through the same detector and feature code as real video.
 
-The test-set loss reported by training is measured on synthetic reps, so it says nothing about real accuracy.
-To check that, hold out real clips the model never trained on.
+Outcomes follow a rule we wrote: about 65% makes for clean form, falling toward 8% with flaws, judged on the
+noise-free shot. **Until real shots are added, the network has only learned that rule.** Its output is a form score
+shaped like a probability, not a measured chance of scoring.
+
+### Validation results
+From `models/eval_report.json`, on 2,400 simulated shots not used in training (seed 7):
+
+| Model | Accuracy | ROC-AUC | Brier (lower is better) |
+|---|---|---|---|
+| Ensemble (this design) | 0.646 | 0.682 | 0.221 |
+| Same inputs, no CNN (one network) | 0.632 | 0.678 | 0.222 |
+| Previous small model | 0.628 | 0.674 | 0.225 |
+| Best possible on this simulator | 0.658 | 0.703 | 0.213 |
+| Always guess "miss" | 0.508 | 0.500 | |
+
+Ensemble confusion matrix at a 50% threshold: 903 makes called make, 278 makes called miss, 572 misses called make,
+647 misses called miss. Scores are modest by design: outcomes are random draws with at most a 65% make chance.
+
+What these show, using a paired bootstrap:
+* Against the previous model, the Brier improvement is small but real (+0.004, 95% interval 0.002 to 0.007). The
+  ROC-AUC improvement (+0.008) is **not** distinguishable from chance (-0.005 to 0.020).
+* **The CNN's contribution is not detectable** against a three-network ensemble without it (ROC-AUC +0.004,
+  -0.003 to 0.011). The summary features already describe the simulated flaws. Whether the sequence helps on real
+  shots is untested.
+* None of this is real-world accuracy.
+
+### Real shots and fine-tuning
+`scripts/ingest_youtube.py --label make|miss` saves each shot's sequence and measurements to `data/real_shots/`
+(one file per clip; ingesting a clip again replaces it). Training pre-trains on simulated shots, then fine-tunes each
+network on the real ones at a small learning rate, mixed with simulated shots so it does not forget the basics.
+Poorly visible shots count less.
+
+With 50+ real shots from at least two clips, including makes and misses, the report adds real results from
+cross-validation grouped by clip, so a model is never tested on a clip it trained on. These score the fine-tuning
+recipe, since the final model is trained on every clip. Because a label covers a whole clip, clips that are all makes
+or all misses can let the model learn the camera setup instead of the shot; mixed clips split into separate time
+ranges are safer.
 
 ### Choosing the #1 fix
-**Integrated gradients:** walk in small steps from an ideal rep (middle of every window) to your rep, and add up how
-much each input pushed the network's output along the way. Among the metrics *outside* their window, the one with the
-most negative push becomes the fix, so the coach never "fixes" something already in range. In Rep-Counter mode the
-most frequent fix is reported as the recurring flaw.
+**Integrated gradients:** walk in small steps from an ideal simulated rep to yours, and add up how much each input
+pushed the output along the way, both summary numbers and sequence channels. Among measurements *outside* their
+window, the one with the most negative push becomes the fix, so the coach never "fixes" something already in range.
+In Rep-Counter mode the most frequent fix is reported as the recurring flaw.
 
 ## Limits
 * Shot detection and accuracy have been tested on synthetic motion only. Check against real footage and tune the
   thresholds in `app/events.py`.
-* Pose follows one person. Clips with a rebounder or crowd can track the wrong one.
+* Pose follows one person. On a courtside clip of a small, distant player, it tracked a spectator instead.
+* The subject needs to be large in frame. At about 190 pixels tall, elbow angles were off by around 20°.
 * A catch above the head followed by a full arm extension could count as a rep.
 * Front-on views make elbow and knee angles less reliable, since they bend mostly in depth.
 * Rep-Counter counts during playback of an uploaded video, not live from the camera.
