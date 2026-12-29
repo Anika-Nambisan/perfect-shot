@@ -13,7 +13,7 @@ live camera (Rep-Counter)
   -> 3D pose in the browser   static/live/live.mjs     (MediaPipe for web)
   -> dip, set point, release  static/live/detector.mjs
   -> POST /api/score-rep      app/live.py -> same measurements, model and coach as above
-  -> full-screen flash, voice static/live/live.mjs
+  -> result card, voice      static/live/live.mjs
 ```
 
 ## Libraries
@@ -181,7 +181,8 @@ or two to the computer, which computes the measurements with the same Python cod
 the score. The browser's shot detector is a port of `app/events.py`; `tests/test_live.py` checks that both find the
 same shots. A release is confirmed about half a second after it happens.
 
-The flash and "% FORM" show the **similarity score**, not make %: green from 85, amber from 65, red below.
+The result card shows the #1 cue, **make %** (the network's estimate, not a tracked result) and the similarity score
+as "% form". The colour of its status pill follows form only: green from 85, amber from 65, red below.
 
 **Make tracking (90° side view only).** You tap both edges of the rim once. For 3.5 s after each release the app
 looks, in a box around the rim, for orange pixels that are moving. Seen above the rim and then below it within its

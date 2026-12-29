@@ -40,7 +40,7 @@ def test_model(monkeypatch, ensemble):
 
 
 def test_static_page():
-    assert "PERFECT" in client.get("/").text
+    assert "The Perfect Shot" in client.get("/").text
     assert client.get("/app.css").status_code == client.get("/app.mjs").status_code == 200
     for path in ("/settings.mjs", "/live/live.mjs", "/live/detector.mjs", "/live/rim.mjs"):
         assert "javascript" in client.get(path).headers["content-type"], path

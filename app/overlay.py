@@ -11,7 +11,7 @@ LIMBS = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23), (12, 24), (
 ARM = {"right": (12, 14, 16), "left": (11, 13, 15)}
 LEG = {"right": (24, 26, 28), "left": (23, 25, 27)}
 # BGR
-GREEN, ORANGE, WHITE, CYAN, PILL, MUTED = (120, 255, 90), (0, 150, 255), (255, 255, 255), (255, 220, 60), (18, 14, 12), (170, 170, 170)
+GREEN, ORANGE, WHITE, CYAN, PILL, MUTED = (120, 255, 90), (0, 150, 255), (255, 255, 255), (255, 220, 60), (31, 29, 29), (139, 134, 134)
 RELEASE_BEFORE_S, RELEASE_AFTER_S, FOLLOW_S, SET_BEFORE_S, DIP_HOLD_S = 0.04, 0.2, 1.0, 0.08, 0.1
 
 
@@ -91,7 +91,8 @@ def draw_skeleton(frame, points, vis, hand: str, unit: float) -> None:
     for a, b, colour in bones:
         cv2.line(frame, _px(a), _px(b), colour, thick, cv2.LINE_AA)
     for point in joints.values():
-        cv2.circle(frame, _px(point), dot, WHITE, -1, cv2.LINE_AA)
+        cv2.circle(frame, _px(point), dot + thick, CYAN, max(thick // 2, 1), cv2.LINE_AA)  # ring
+        cv2.circle(frame, _px(point), max(dot - 1, 2), WHITE, -1, cv2.LINE_AA)
 
 
 def draw_angle(frame, points, vis, joints, degrees: float, unit: float, colour) -> None:
@@ -122,7 +123,7 @@ def draw_angle(frame, points, vis, joints, degrees: float, unit: float, colour) 
     cv2.putText(frame, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * unit, colour, 1, cv2.LINE_AA)
 
 
-def pill(frame, x: int, y: int, width: int, height: int, opacity: float = 0.68) -> None:
+def pill(frame, x: int, y: int, width: int, height: int, opacity: float = 0.8) -> None:
     """Semi-transparent dark rounded rectangle."""
     shade = frame.copy()
     r = height // 2

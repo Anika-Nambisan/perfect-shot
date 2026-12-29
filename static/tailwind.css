@@ -4,25 +4,88 @@
 @source "./settings.mjs";
 @source "./live/live.mjs";
 
+/* Apple dark "theater" tokens: flat surfaces, no shadows, no hard borders. */
+@theme {
+  --color-canvas: #000000;
+  --color-ink: #1d1d1f;
+  --color-charcoal: #333336;
+  --color-smoke: #474747;
+  --color-slate: #86868b;
+  --color-cloud: #f5f5f7;
+  --color-blue: #0071e3;
+  --color-go: #30d158;
+  --color-warn: #ffd60a;
+  --color-stop: #ff453a;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", sans-serif;
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@utility hero {
+  font-weight: 600;
+  line-height: 1.07;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+@utility glass {
+  background-color: color-mix(in srgb, var(--color-ink) 80%, transparent);
+  color: var(--color-cloud);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
 @layer components {
-  .card { @apply rounded-2xl border border-neutral-700 bg-neutral-900 p-4; }
-  .label { @apply text-xs font-bold tracking-widest text-neutral-300 uppercase; }
-  .field { @apply w-full min-w-0 rounded-xl border border-neutral-600 bg-black px-3 py-2 text-base text-white; }
-  .primary { @apply rounded-xl bg-orange-500 py-4 text-lg font-black text-black active:bg-orange-400 disabled:opacity-40; }
-  .stat { @apply text-5xl font-black tabular-nums; }
-  .seg { @apply flex gap-1 rounded-xl bg-neutral-800 p-1; }
-  .seg button { @apply min-h-11 min-w-16 rounded-lg px-3 text-sm font-bold text-neutral-300; }
-  .seg button[aria-pressed="true"] { @apply bg-white text-black; }
+  .card { @apply rounded-[28px] bg-ink p-6; }
+  .label { @apply text-[13px] font-semibold text-slate; }
+  .field { @apply w-full min-w-0 rounded-2xl bg-charcoal px-4 py-3 text-base text-cloud placeholder:text-slate; }
+  .stat { @apply hero text-5xl; }
+  .primary { @apply min-h-14 w-full rounded-full bg-blue px-6 text-lg font-semibold text-white; }
+  .secondary { @apply min-h-12 rounded-full bg-charcoal px-5 font-semibold text-cloud; }
+  .primary, .secondary, .pill-button { transition: transform 250ms var(--ease-spring), opacity 250ms var(--ease-spring); }
+  .primary:active, .secondary:active, .pill-button:active { transform: scale(0.97); }
+  .primary:disabled { @apply opacity-40; }
+
+  /* Segmented control with one indicator that slides to the pressed button (positioned by settings.mjs). */
+  .seg { @apply relative isolate flex gap-1 rounded-full bg-charcoal p-1; }
+  .seg::before {
+    content: ""; position: absolute; top: 0; left: 0; z-index: -1; border-radius: 980px; background: var(--color-cloud);
+    width: var(--w, 0); height: var(--h, 0); transform: translate(var(--x, 0), var(--y, 0));
+  }
+  .seg.ready::before { transition: transform 320ms var(--ease-spring), width 320ms var(--ease-spring), height 320ms var(--ease-spring); }
+  .seg button { @apply min-h-11 min-w-16 rounded-full px-3 text-sm font-semibold text-cloud; transition: color 250ms var(--ease-spring); }
+  .seg button[aria-pressed="true"] { @apply text-ink; }
   .seg-wide button { @apply flex-1; }
-  .seg-stack { @apply flex-col; }
-  .banner { @apply pointer-events-none absolute inset-x-4 top-1/2 -translate-y-1/2 rounded-3xl bg-black/75 p-4 text-center font-black break-words; font-size: 13vw; line-height: 1.1; }
-  .flash { @apply fixed inset-0 z-20 flex flex-col items-center justify-center gap-4 p-4 text-center font-black; }
+  .seg-stack { @apply flex-col rounded-[28px]; }
+
+  /* Sections ease in whenever they stop being display:none. */
+  .reveal { animation: rise 350ms var(--ease-spring) both; }
+  .fade { animation: fade 300ms var(--ease-spring) both; }
+  .pop { animation: pop 350ms var(--ease-spring) both; }
+
+  .banner { @apply hero pointer-events-none absolute inset-x-6 top-1/2 text-center break-words; translate: 0 -50%; font-size: 13vw; text-shadow: none; }
+  .banner-plate { @apply glass inline-block rounded-[28px] px-8 py-4; }
+  .spinner { @apply size-5 shrink-0 animate-spin rounded-full border-2 border-smoke border-t-cloud; }
+
+  /* Post-shot result: black backdrop, one elevated card, sized to read from across the court. */
+  .flash { @apply fixed inset-0 z-20 flex flex-col items-center justify-center bg-canvas p-4 text-center; animation: fade 250ms var(--ease-spring) both; }
   .flash.hidden { display: none; }
-  .flash-green { @apply bg-green-500 text-black; }
-  .flash-amber { @apply bg-amber-400 text-black; }
-  .flash-red { @apply bg-red-600 text-white; }
-  .flash-grey { @apply bg-neutral-700 text-white; }
-  .flash-big { font-size: min(22vw, 18vh); line-height: 1; }
-  .flash-medium { font-size: min(13vw, 10vh); line-height: 1.05; }
-  .flash-small { font-size: min(8vw, 6vh); line-height: 1.15; }
+  .flash.leaving { opacity: 0; transition: opacity 300ms var(--ease-spring); pointer-events: none; }
+  .flash-card { @apply flex w-full max-w-md flex-col items-center gap-4 rounded-[28px] bg-ink px-6 py-7; animation: rise 350ms var(--ease-spring) both; }
+  .flash-title { @apply hero text-slate; font-size: min(10vw, 6vh); }
+  .flash-status { @apply hero w-full rounded-full py-3; font-size: min(12vw, 7vh); }
+  .status-green { @apply bg-go text-canvas; }
+  .status-amber { @apply bg-warn text-canvas; }
+  .status-red { @apply bg-stop text-white; }
+  .status-grey { @apply bg-charcoal text-cloud; }
+  .flash-cue { @apply hero; font-size: min(14vw, 8.5vh); }
+  .flash-number { @apply hero; font-size: min(30vw, 17vh); line-height: 1; }
+  .flash-note { @apply text-slate; font-size: min(5.5vw, 3vh); }
+}
+
+@keyframes rise { from { opacity: 0; transform: translateY(16px) scale(0.985); } to { opacity: 1; transform: none; } }
+@keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes pop { from { opacity: 0; transform: scale(1.35); } to { opacity: 1; transform: none; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before { animation-duration: 1ms !important; transition-duration: 1ms !important; }
 }

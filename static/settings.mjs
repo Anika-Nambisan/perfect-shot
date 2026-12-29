@@ -20,7 +20,20 @@ export function paint() {
     });
   });
   listeners.forEach((listener) => listener());
+  document.querySelectorAll(".seg").forEach(slide);
 }
+
+// Move a segmented control's indicator under its pressed button.
+function slide(group) {
+  const button = group.querySelector('[aria-pressed="true"]');
+  if (!button?.offsetWidth) { group.classList.remove("ready"); return; } // hidden: place it, unanimated, when shown
+  for (const [name, value] of [["--x", button.offsetLeft], ["--y", button.offsetTop], ["--w", button.offsetWidth], ["--h", button.offsetHeight]]) {
+    group.style.setProperty(name, `${value}px`);
+  }
+  if (!group.classList.contains("ready")) requestAnimationFrame(() => group.classList.add("ready"));
+}
+const resized = new ResizeObserver((entries) => entries.forEach((entry) => slide(entry.target)));
+document.querySelectorAll(".seg").forEach((group) => resized.observe(group));
 
 document.querySelectorAll("[data-setting] button").forEach((button) => {
   button.addEventListener("click", (event) => {

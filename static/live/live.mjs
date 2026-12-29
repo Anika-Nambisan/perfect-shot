@@ -5,7 +5,7 @@ import { findBall, MakeJudge, WINDOW_S } from "./rim.mjs";
 
 const VISION = "/vendor/tasks-vision";
 const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28]];
-const FLASH_MS = 2600;
+const FLASH_MS = 2600, LEAVE_MS = 300;
 const $ = (id) => document.getElementById(id);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -24,15 +24,48 @@ async function loadPose() {
   return landmarker;
 }
 
-async function openCamera(video) {
-  if (!navigator.mediaDevices?.getUserMedia) {
-    throw new Error("The camera needs a secure (https) address. See README: phone setup.");
-  }
-  video.srcObject = await navigator.mediaDevices.getUserMedia({
+async function openCamera(video, current) {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Failure("insecure");
+  const stream = await navigator.mediaDevices.getUserMedia({
     audio: false,
     video: { facingMode: "user", width: { ideal: 720 }, height: { ideal: 1280 }, frameRate: { ideal: 30 } },
   });
+  if (session !== current) { stream.getTracks().forEach((track) => track.stop()); return; } // arrived after giving up
+  video.srcObject = stream;
   await video.play();
+}
+
+// ---- loader and error recovery ------------------------------------------------------------------
+class Failure extends Error {
+  constructor(name) { super(name); this.name = name; }
+}
+
+const within = (seconds, promise) => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Failure("timeout")), seconds * 1000);
+  promise.then(resolve, reject).finally(() => clearTimeout(timer));
+});
+
+function loading(text) {
+  $("loader").classList.toggle("hidden", !text);
+  $("loader").classList.toggle("flex", Boolean(text));
+  $("loading").classList.remove("hidden");
+  $("loaderror").classList.replace("flex", "hidden");
+  $("loadtext").textContent = text;
+}
+
+function failed(error) {
+  const [title, text] = {
+    insecure: ["Camera needs https", "Open the https address printed by scripts/serve_https.py (see README, phone setup)."],
+    NotAllowedError: ["Camera is blocked", "Allow camera access for this site, then try again. On iPhone: the aA menu in Safari, Website Settings, Camera."],
+    NotFoundError: ["No camera found", "This device has no camera the browser can use."],
+    NotReadableError: ["Camera is busy", "Close other apps that are using the camera, then try again."],
+    timeout: ["This is taking too long", "Check that the computer running the app is on and on the same network, then try again."],
+  }[error.name] ?? ["Could not start", error.message];
+  $("errortitle").textContent = title;
+  $("errortext").textContent = text;
+  $("loading").classList.add("hidden");
+  $("loaderror").classList.replace("hidden", "flex");
+  $("loader").classList.replace("hidden", "flex");
 }
 
 async function keepAwake() {
@@ -43,27 +76,43 @@ document.addEventListener("visibilitychange", () => {
 });
 
 function banner(text) {
-  $("banner").textContent = text;
+  // A fresh node each time so the entrance animation replays for every countdown number.
+  $("banner").replaceChildren(element("span", "banner-plate pop", text));
   $("banner").classList.toggle("hidden", !text);
 }
 
 function counter() {
-  const target = Number(settings.target);
+  const target = Number(session.target);
   const made = session.reps.filter((r) => r.result === "make").length;
   const judged = session.reps.filter((r) => r.result === "make" || r.result === "miss").length;
   $("livecount").textContent = target ? `${session.reps.length}/${target}` : `${session.reps.length}`;
-  $("livemakes").textContent = session.angle === "90" ? `${made} of ${judged} seen went in` : "Form only";
+  $("livemakes").textContent = session.angle === "90" ? `${made} of ${judged} in` : "Form Only";
 }
 
-function flash(colour, lines, ms = FLASH_MS) {
+// The result card. parts: [class, text] pairs.
+function flash(parts, ms = FLASH_MS) {
   const box = $("flash");
-  box.className = `flash flash-${colour}`;
-  box.replaceChildren(...lines.map(([text, size]) => element("div", `flash-${size}`, text)));
+  const card = element("div", "flash-card");
+  card.append(...parts.map(([name, text]) => element("div", `flash-${name}`, text)));
   clearTimeout(flash.timer);
-  if (ms) flash.timer = setTimeout(() => box.classList.add("hidden"), ms);
+  clearTimeout(flash.leave);
+  box.className = "flash";
+  box.replaceChildren(card);
+  if (!ms) return;
+  flash.timer = setTimeout(() => {
+    box.classList.add("leaving");
+    flash.leave = setTimeout(() => box.classList.add("hidden"), LEAVE_MS);
+  }, ms);
+}
+
+function hideFlash() {
+  clearTimeout(flash.timer);
+  clearTimeout(flash.leave);
+  $("flash").classList.add("hidden");
 }
 
 const colourFor = (score) => (score >= 85 ? "green" : score >= 65 ? "amber" : "red");
+const STATUS = { green: "Great form", amber: "Adjust", red: "Fix this" };
 
 // ---- drawing: mirrored, like a selfie ----------------------------------------------------------
 function draw(video, pose) {
@@ -107,7 +156,8 @@ function markRim() {
   return new Promise((resolve) => {
     const onTap = (event) => {
       const box = canvas.getBoundingClientRect();
-      const scale = Math.min(box.width / canvas.width, box.height / canvas.height);
+      const fit = getComputedStyle(canvas).objectFit === "contain" ? Math.min : Math.max;
+      const scale = fit(box.width / canvas.width, box.height / canvas.height);
       const x = (event.clientX - box.left - (box.width - canvas.width * scale) / 2) / scale;
       const y = (event.clientY - box.top - (box.height - canvas.height * scale) / 2) / scale;
       taps.push({ x: canvas.width - x, y });
@@ -169,7 +219,7 @@ const json = (body) => ({ method: "POST", headers: { "Content-Type": "applicatio
 async function handle(event) {
   const current = session;
   if (event.status === "rejected") {
-    flash("grey", [["NOT COUNTED", "medium"], [event.reason.toUpperCase(), "small"]], 2000);
+    flash([["status status-grey", "Not counted"], ["cue", event.reason]], 2000);
     say(event.reason);
     return;
   }
@@ -180,7 +230,7 @@ async function handle(event) {
   const goal = Number(current.target) === rep.number;
   if (goal) current.done = true; // stop counting while the last rep is scored
 
-  const title = current.target !== "0" ? `REP ${rep.number} / ${current.target}` : `REP ${rep.number}`;
+  const title = current.target !== "0" ? `Rep ${rep.number} of ${current.target}` : `Rep ${rep.number}`;
   try {
     const scored = await request("/api/score-rep", json({
       session_id: current.id, hand: current.hand, angle: current.angle, aspect: current.aspect,
@@ -191,12 +241,14 @@ async function handle(event) {
     current.recurring = scored.recurring;
     if (rep.result) sendResult(rep);
     if (session !== current) return; // stopped while this shot was being scored
-    flash(colourFor(scored.similarity), [[title, "medium"], [`${scored.similarity}% FORM`, "big"], [scored.fix.cue.toUpperCase(), "medium"]]);
+    const colour = colourFor(scored.similarity);
+    flash([["title", title], [`status status-${colour}`, STATUS[colour]], ["cue", scored.fix.cue],
+      ["number", `${scored.make_probability}%`], ["note", `Make %  ·  ${scored.similarity}% form`]]);
     say(`${rep.number}. ${scored.fix.cue}`);
   } catch (error) {
     console.warn(error.message);
     if (session !== current) return;
-    flash("grey", [[title, "big"], ["NO SCORE", "medium"]]);
+    flash([["title", title], ["status status-grey", "No score"]]);
     say(`${rep.number}`);
   }
   if (goal && session === current) setTimeout(() => session === current && finish(true), FLASH_MS);
@@ -209,7 +261,14 @@ function loop() {
   if (video.readyState >= 2 && video.currentTime !== session.lastVideoTime) {
     session.lastVideoTime = video.currentTime;
     const now = performance.now();
-    const pose = landmarker.detectForVideo(video, now);
+    let pose;
+    try { pose = landmarker.detectForVideo(video, now); }
+    catch (error) {
+      console.warn(error.message);
+      stopCamera();
+      failed(new Error("Pose tracking stopped unexpectedly. Try again."));
+      return;
+    }
     session.aspect = video.videoWidth / video.videoHeight;
     watchRim(video, now / 1000);
     draw(video, pose);
@@ -240,22 +299,30 @@ async function start() {
     reps: [], judges: [], rim: null, tracking: false, done: false, recurring: null,
     detector: new RepDetector(settings.hand), seen: [],
   };
-  $("livestatus").textContent = "";
+  $("livefps").textContent = "";
+  $("stage").classList.toggle("object-contain", current.angle === "90"); // the rim may sit near the edge
+  $("stage").classList.toggle("object-cover", current.angle !== "90");
+  banner("");
   $("summary").classList.add("hidden");
   $("court").classList.remove("hidden");
   counter();
-  banner("Loading camera and model…");
+  loading("Opening camera…");
   keepAwake();
   try {
     const video = $("camera");
-    await openCamera(video);
-    await Promise.all([loadPose(), request("/api/warmup")]);
+    await within(30, openCamera(video, current));
+    if (session !== current) return;
+    loading("Loading pose model…");
+    await within(60, loadPose());
+    if (session !== current) return;
+    loading("Preparing coach…");
+    await within(180, request("/api/warmup")); // the very first run trains the model
     if (session !== current) return;
     requestAnimationFrame(loop);
     // The pose model's first few frames are very slow; get them done before the countdown.
-    while (session === current && current.seen.length < 4) await wait(100);
+    await within(30, (async () => { while (session === current && current.seen.length < 4) await wait(100); })());
     if (session !== current) return;
-    banner("");
+    loading("");
     if (current.angle === "90") {
       current.rim = await markRim();
       if (session !== current) return;
@@ -273,23 +340,29 @@ async function start() {
     say("Shoot");
     current.tracking = true;
   } catch (error) {
-    close();
-    $("livestatus").textContent = error.name === "NotAllowedError" ? "Camera permission was denied." : error.message;
+    if (session !== current) return;
+    console.warn(error.name, error.message);
+    stopCamera();
+    failed(error);
   }
+}
+
+// Release the camera but keep the screen up (for errors). Ends the session's loop.
+function stopCamera(current = session) {
+  session = current === session ? null : session;
+  current?.cancelRim?.();
+  current?.lock?.release().catch(() => {});
+  const video = $("camera");
+  video.srcObject?.getTracks().forEach((track) => track.stop());
+  video.srcObject = null;
 }
 
 function close() {
   const current = session;
-  session = null;
-  if (!current) return null;
-  current.cancelRim?.();
-  current.lock?.release().catch(() => {});
-  const video = $("camera");
-  video.srcObject?.getTracks().forEach((track) => track.stop());
-  video.srcObject = null;
-  clearTimeout(flash.timer);
+  if (current) stopCamera(current);
   $("court").classList.add("hidden");
-  $("flash").classList.add("hidden");
+  $("loader").classList.replace("flex", "hidden");
+  hideFlash();
   return current;
 }
 
@@ -309,7 +382,8 @@ async function finish(goalReached) {
   const words = !done.reps.length ? "No reps counted."
     : flaw ? `Work on this: ${flaw.text}` : "Every scored rep was in range.";
   if (goalReached) {
-    flash("green", [["GOAL!", "big"], [`${done.reps.length} REPS`, "medium"], [flaw ? flaw.cue.toUpperCase() : "CLEAN FORM", "medium"]], 6000);
+    flash([["status status-green", "Goal reached"], ["number", `${done.reps.length}`], ["note", "reps"],
+      ["cue", flaw ? flaw.cue : "Clean form"]], 6000);
     say(`Goal reached. ${done.reps.length} reps. ${words}`, true);
   } else {
     say(words);
@@ -318,27 +392,28 @@ async function finish(goalReached) {
 }
 
 // ---- summary, with make/miss correction ------------------------------------------------------------
-const RESULT_LABEL = { make: "✅ Make", miss: "❌ Miss", unknown: "? Unsure", null: "? Unsure" };
+const RESULT_LABEL = { make: "Make", miss: "Miss", unknown: "Unsure", null: "Unsure" };
 
 function summary(done, words) {
   const box = $("summary");
   const scored = done.reps.filter((r) => r.assessment);
-  const average = scored.length ? Math.round(scored.reduce((s, r) => s + r.assessment.similarity, 0) / scored.length) : null;
+  const mean = (key) => Math.round(scored.reduce((s, r) => s + r.assessment[key], 0) / scored.length);
   box.replaceChildren(
     element("h2", "label", "Session summary"),
-    element("p", "text-4xl font-black", `${done.reps.length} reps${average === null ? "" : ` · ${average}% form`}`),
-    element("p", "text-lg font-bold text-orange-400", words),
+    element("p", "hero text-4xl", `${done.reps.length} ${done.reps.length === 1 ? "rep" : "reps"}`),
+    element("p", "hero text-xl tabular-nums", scored.length ? `${mean("make_probability")}% make · ${mean("similarity")}% form` : ""),
+    element("p", "text-[17px] text-slate", words),
   );
   if (done.angle === "90" && scored.length) {
-    box.append(element("p", "text-xs text-neutral-400", "Tap a result to correct it. Makes and misses are saved to fine-tune the model."));
+    box.append(element("p", "text-xs text-slate", "Tap a result to correct it. Makes and misses are saved to fine-tune the model."));
   }
   for (const rep of done.reps) {
-    const row = element("div", "flex items-center justify-between gap-2 rounded-lg bg-neutral-800 px-3 py-2 text-sm");
-    row.append(element("span", "font-bold", `${rep.number}. ${rep.assessment?.fix.cue ?? "No score"}`));
+    const row = element("div", "flex min-h-12 items-center justify-between gap-2 border-t border-smoke pt-3 text-sm");
+    row.append(element("span", "font-semibold", `${rep.number}. ${rep.assessment?.fix.cue ?? "No score"}`));
     const right = element("div", "flex items-center gap-2");
-    right.append(element("span", "tabular-nums", rep.assessment ? `${rep.assessment.similarity}%` : ""));
+    right.append(element("span", "tabular-nums", rep.assessment ? `${rep.assessment.make_probability}%` : ""));
     if (done.angle === "90" && rep.id !== undefined) {
-      const toggle = element("button", "min-h-11 rounded-lg bg-neutral-700 px-3 font-bold", RESULT_LABEL[rep.result]);
+      const toggle = element("button", "pill-button min-h-11 rounded-full bg-charcoal px-4 font-semibold", RESULT_LABEL[rep.result]);
       toggle.addEventListener("click", async () => {
         const next = { make: "miss", miss: "unknown" }[rep.result] ?? "make";
         rep.result = next;
@@ -356,5 +431,7 @@ function summary(done, words) {
 }
 
 $("start").addEventListener("click", start);
-$("stop").addEventListener("click", () => finish(false));
+$("stop").addEventListener("click", () => (session ? finish(false) : close()));
+$("back").addEventListener("click", close);
+$("retry").addEventListener("click", start);
 export const stopLive = () => close();

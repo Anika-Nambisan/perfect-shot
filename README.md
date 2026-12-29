@@ -29,7 +29,7 @@ yourself, so the browser warns you: choose to continue to the site (Safari: Show
 There is no login, so only run it on a network you trust. Outdoor courts often have no Wi-Fi; a phone hotspot that
 your laptop joins works too.
 
-Stand the phone upright with the selfie camera facing you, tap **Start**, allow the camera, and walk back during the
+Stand the phone upright with the selfie camera facing you, tap **Start Session**, allow the camera, and walk back during the
 countdown. For the 90° side view, first tap the left and right edges of the rim on screen. Turn the ringer and volume
 up so you can hear the coach.
 

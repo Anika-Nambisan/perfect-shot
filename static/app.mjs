@@ -19,7 +19,7 @@ onSettingsChange(() => {
   if (live) $("results").classList.replace("flex", "hidden");
   else if (result) $("results").classList.replace("hidden", "flex");
   $("anglehint").textContent = HINTS[settings.angle];
-  $("hint").textContent = `Upload a video or paste a link. You get a skeleton replay and the one thing to fix. ${HINTS[settings.angle]}`;
+  $("hint").textContent = "Upload a video or paste a link. You get a skeleton replay and the one thing to fix.";
 });
 
 const format = (value, unit) => unit === "deg" ? `${Math.round(value)}°` : unit === "s" ? `${value.toFixed(2)}s`
@@ -34,16 +34,16 @@ function showMetrics(rep) {
       box.append(element("h2", "label pt-3", "Shot mechanics"));
       continue;
     }
-    const row = element("div", "flex items-start justify-between gap-3 border-t border-neutral-800 pt-2");
+    const row = element("div", "flex items-start justify-between gap-3 border-t border-smoke pt-3");
     const left = element("div", "");
     const shaky = result.angle === "front" && (key === "elbow_release" || key === "knee_dip");
     left.append(element("div", "font-semibold", m.label),
-      element("div", "text-xs text-neutral-400",
+      element("div", "text-xs text-slate",
         `target ${format(m.window[0], m.unit)} – ${format(m.window[1], m.unit)} · ${m.source}${shaky ? " · less reliable from the front" : ""}`));
     const right = element("div", "shrink-0 whitespace-nowrap text-right");
     const delta = m.delta === 0 ? "in range" : `${m.delta > 0 ? "+" : "−"}${format(Math.abs(m.delta), m.unit)}`;
-    right.append(element("div", "text-lg font-black", format(m.value, m.unit)),
-      element("div", `text-sm font-bold ${m.delta === 0 ? "text-green-400" : "text-orange-400"}`, delta));
+    right.append(element("div", "hero text-xl", format(m.value, m.unit)),
+      element("div", `text-sm font-semibold ${m.delta === 0 ? "text-go" : "text-warn"}`, delta));
     row.append(left, right);
     box.append(row);
   }
@@ -74,8 +74,8 @@ function show(data) {
   $("fixlabel").textContent = flaw ? "#1 recurring flaw" : "#1 fix";
   $("fixtext").textContent = flaw ? `${flaw.text} (${flaw.count} of ${flaw.total} shots)` : first.fix.text;
   $("replist").replaceChildren(element("h2", "label", "Shots (tap for detail)"), ...data.reps.map((rep) => {
-    const button = element("button", "flex justify-between gap-2 rounded-lg bg-neutral-800 px-3 py-2 text-left text-sm");
-    button.append(element("span", "font-bold", `${rep.number}. ${rep.fix.cue}`), element("span", "", `${rep.make_probability}%`));
+    const button = element("button", "pill-button flex min-h-11 items-center justify-between gap-2 rounded-full bg-charcoal px-4 text-left text-sm tabular-nums");
+    button.append(element("span", "font-semibold", `${rep.number}. ${rep.fix.cue}`), element("span", "", `${rep.make_probability}%`));
     button.addEventListener("click", () => { showMetrics(rep); $("video").currentTime = rep.dip_time; });
     return button;
   }));
@@ -130,5 +130,5 @@ $("form").addEventListener("submit", async (event) => {
 });
 
 fetch("/api/config").then((r) => r.json()).then((c) => $("youtube").classList.toggle("hidden", !c.youtube));
-$("play").textContent = "▶ Replay with coach";
+$("play").textContent = "Replay with coach";
 paint();
