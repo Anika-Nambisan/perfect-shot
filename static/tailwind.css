@@ -7,12 +7,15 @@
 /* court-dark theme: matte black, hairline strokes, no shadows or gradients, one accent. */
 @theme {
   --color-canvas: #050505;
-  --color-ink: #111113;      /* cards */
-  --color-line: #222226;     /* hairline stroke */
+  --color-ink: #0f0f12;      /* cards */
+  --color-line: #1e1e24;     /* hairline stroke */
   --color-charcoal: #1a1a1d; /* inactive toggles and fields */
+  --color-raised: #1a1a1f;   /* file button */
+  --color-ember: #1c120d;    /* fill behind an active toggle */
+  --color-micro: #71717a;    /* micro-labels */
   --color-slate: #8e8e93;
-  --color-cloud: #ffffff;    /* text and active toggles */
-  --color-court: #ff4d00;    /* ONLY the primary action, live rep ring and shooting arm. Text on it is canvas. */
+  --color-cloud: #ffffff;    /* text */
+  --color-court: #ff4d00;    /* every active accent. Text on it is canvas. */
   --color-go: #30d158;
   --color-warn: #ffd60a;
   --color-stop: #ff453a;
@@ -38,8 +41,8 @@ html { background: var(--color-canvas); color-scheme: dark; }
 }
 
 @layer components {
-  .card { @apply rounded-[24px] border border-line bg-ink p-5; }
-  .label { @apply text-[11px] font-bold tracking-[0.08em] text-slate uppercase; }
+  .card { @apply rounded-[20px] border border-line bg-ink p-5; }
+  .label { @apply text-[11px] font-bold tracking-[0.1em] text-micro uppercase; }
   .field { @apply w-full min-w-0 rounded-2xl bg-charcoal px-4 py-3 text-base font-normal tracking-normal text-cloud normal-case placeholder:text-slate; }
   .stat { @apply hero text-5xl; }
   .primary { @apply min-h-14 w-full rounded-full bg-court px-6 text-lg font-bold tracking-[-0.03em] text-canvas; }
@@ -51,12 +54,14 @@ html { background: var(--color-canvas); color-scheme: dark; }
   /* Segmented control with one indicator that slides to the pressed button (positioned by settings.mjs). */
   .seg { @apply relative isolate flex gap-1 rounded-full bg-charcoal p-1; }
   .seg::before {
-    content: ""; position: absolute; top: 0; left: 0; z-index: -1; border-radius: var(--r, 980px); background: var(--color-cloud);
+    content: ""; position: absolute; top: 0; left: 0; z-index: -1; border-radius: var(--r, 980px); background: var(--color-ember); border: 1.5px solid var(--color-court);
     width: var(--w, 0); height: var(--h, 0); transform: translate(var(--x, 0), var(--y, 0));
   }
   .seg.ready::before { transition: transform 320ms var(--ease-spring), width 320ms var(--ease-spring), height 320ms var(--ease-spring); }
   .seg button { @apply min-h-11 min-w-16 rounded-full px-3 text-sm font-semibold text-slate tabular-nums; transition: color 250ms var(--ease-spring); }
-  .seg button[aria-pressed="true"] { @apply font-bold text-canvas; }
+  .seg button[aria-pressed="true"] { @apply font-bold text-cloud; }
+  .seg-primary::before { background: var(--color-court); }
+  .seg-primary button[aria-pressed="true"] { @apply text-canvas; }
   .seg-wide button { @apply flex-1; }
   .seg-cols { --r: 18px; @apply grid grid-cols-3 rounded-[22px]; }
   .seg-cols button { @apply min-h-13 min-w-0 rounded-[18px] px-1 leading-tight; }
@@ -65,18 +70,18 @@ html { background: var(--color-canvas); color-scheme: dark; }
   /* Make | Miss | Skip for one shot. */
   .pills { @apply flex shrink-0 gap-1 rounded-full bg-charcoal p-1; }
   .pills button { @apply min-h-11 min-w-14 rounded-full px-3 text-sm font-semibold text-slate; }
-  .pills button[aria-pressed="true"] { @apply bg-cloud font-bold text-canvas; }
+  .pills button[aria-pressed="true"] { @apply bg-ember font-bold text-cloud; box-shadow: inset 0 0 0 1.5px var(--color-court); }
   .pills button:disabled { @apply opacity-60; }
 
   /* The rep being counted or looked at. */
-  .rep-row[aria-current="true"] { box-shadow: inset 0 0 0 2px var(--color-cloud); }
+  .rep-row[aria-current="true"] { box-shadow: inset 0 0 0 2px var(--color-court); }
   .ring-track, .ring-fill { fill: none; stroke-width: 4; }
   .ring-track { stroke: var(--color-line); }
   .ring-fill { stroke: var(--color-court); stroke-dasharray: 100; stroke-dashoffset: 100; transition: stroke-dashoffset 350ms var(--ease-spring); }
 
   /* Tap-to-lock: the ring over the chosen player. Position its centre with left/top. */
   .lock-ring {
-    @apply pointer-events-none absolute size-12 rounded-full border-[3px] border-cloud;
+    @apply pointer-events-none absolute size-12 rounded-full border-[3px] border-court;
     translate: -50% -50%;
     outline: 2px solid var(--color-canvas);
     animation: pop 350ms var(--ease-spring) both;
@@ -85,6 +90,16 @@ html { background: var(--color-canvas); color-scheme: dark; }
   .model-pill { @apply self-start rounded-full bg-charcoal px-4 py-2 text-[13px] font-semibold text-cloud tabular-nums; }
   .model-pill.hidden { display: none; }
 
+  /* Telemetry accents: a bar before each section title, a dot on the model readout. */
+  .card h2.hero::before { content: ""; display: inline-block; width: 3px; height: 0.85em; margin-right: 8px; border-radius: 2px; background: var(--color-court); }
+  .model-pill::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 8px; border-radius: 6px; background: var(--color-court); vertical-align: middle; }
+
+  /* Downloading / tracking / scoring. */
+  .steps { @apply grid grid-cols-3 gap-2 text-[11px] leading-tight font-bold tracking-[0.1em] text-micro uppercase; }
+  .steps li { @apply border-t-[3px] border-line pt-2; }
+  .steps li[data-state="now"] { @apply border-court text-cloud; }
+  .steps li[data-state="done"] { @apply border-court; }
+
   /* Sections ease in whenever they stop being display:none. */
   .reveal { animation: rise 350ms var(--ease-spring) both; }
   .fade { animation: fade 300ms var(--ease-spring) both; }
@@ -92,7 +107,7 @@ html { background: var(--color-canvas); color-scheme: dark; }
 
   .banner { @apply hero pointer-events-none absolute inset-x-6 top-1/2 text-center break-words; translate: 0 -50%; font-size: 13vw; text-shadow: none; }
   .banner-plate { @apply glass inline-block rounded-[24px] px-8 py-4; }
-  .spinner { @apply size-5 shrink-0 animate-spin rounded-full border-2 border-line border-t-cloud; }
+  .spinner { @apply size-5 shrink-0 animate-spin rounded-full border-2 border-line border-t-court; }
 
   /* Post-shot result: black backdrop, one elevated card, sized to read from across the court. */
   .flash { @apply fixed inset-0 z-20 flex flex-col items-center justify-center bg-canvas p-4 text-center; animation: fade 250ms var(--ease-spring) both; }

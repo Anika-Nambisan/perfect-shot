@@ -1,6 +1,7 @@
 """FastAPI server: upload or link a clip, poll the job, watch the result."""
 import hashlib
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -11,7 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import ingest, labels, model as models, pipeline, pose
@@ -32,10 +33,19 @@ YOUTUBE_ENABLED = os.environ.get("PERFECT_SHOT_YOUTUBE", "1") != "0"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     pose.warm()  # start the tracking processes now, so the first video does not wait for them
+    worker.submit(pose.load_models)  # for clips tracked in this process
     yield
 
 
 app = FastAPI(title="The Perfect Shot", lifespan=lifespan)
+
+
+@app.exception_handler(Exception)
+async def unexpected(request, error: Exception):
+    """The page always gets a message it can show."""
+    return JSONResponse({"detail": f"Server error: {str(error)[:200] or type(error).__name__}"}, status_code=500)
+
+
 jobs: "OrderedDict[str, dict]" = OrderedDict()
 jobs_lock = threading.Lock()
 worker = ThreadPoolExecutor(max_workers=1)  # pose estimation is CPU-bound
@@ -100,7 +110,8 @@ def run_job(job_id: str, source: str, options: dict) -> None:
         if job["status"] == "done":
             job["video"] = "failed"  # the scores stand; only the replay is missing
         else:
-            job.update(status="error", error=str(error)[:300])
+            message = re.sub(r"\x1b\[[0-9;]*m", "", str(error))  # yt-dlp colours its errors
+            job.update(status="error", error=message[:300] or type(error).__name__)
     finally:
         for file in job["dir"].iterdir():
             if file.name != "overlay.mp4":

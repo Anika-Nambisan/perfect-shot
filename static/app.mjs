@@ -238,6 +238,31 @@ async function awaitVideo(mine, job) {
   }
 }
 
+// step: 0 sending or downloading, 1 tracking, 2 scoring; null hides the progress block.
+function progress(step, text = "") {
+  $("progress").classList.toggle("hidden", step === null);
+  $("progress").classList.toggle("flex", step !== null);
+  document.querySelectorAll("#progress li").forEach((item, i) => {
+    item.dataset.state = i < step ? "done" : i === step ? "now" : "";
+  });
+  $("progresstext").textContent = text;
+}
+
+const STEPS = { "Tracking 3D pose": 1, "Scoring form": 2 };
+
+// fetch cannot report how much of a video has been sent; XMLHttpRequest can.
+const upload = (body, sent) => new Promise((resolve, reject) => {
+  const xhr = new XMLHttpRequest();
+  const fail = (message) => reject(new Error(message));
+  xhr.open("POST", "/api/analyze");
+  xhr.responseType = "json";
+  xhr.upload.onprogress = (event) => event.lengthComputable && sent(event.loaded / event.total);
+  xhr.onload = () => (xhr.status < 300 && xhr.response ? resolve(xhr.response)
+    : fail(typeof xhr.response?.detail === "string" ? xhr.response.detail : `Request failed (${xhr.status})`));
+  xhr.onerror = () => fail("The upload was interrupted. Check the connection and try again.");
+  xhr.send(body);
+});
+
 const spokenFix = () => (result.summary.recurring && result.reps.length > 1 ? result.summary.recurring : result.reps[0].fix).text;
 
 $("play").addEventListener("click", () => {
@@ -268,12 +293,15 @@ $("form").addEventListener("submit", async (event) => {
   $("results").classList.replace("flex", "hidden");
   $("video").removeAttribute("src");
   $("video").load();
-  $("status").textContent = "Uploading…";
+  $("status").textContent = "";
+  progress(0, hasFile ? "Uploading…" : "Starting…");
   try {
-    const job = await request("/api/analyze", { method: "POST", body });
-    for (;;) {
-      await pause(800);
-      const state = await request(`/api/jobs/${job.job_id}`);
+    const job = await upload(body, (share) => progress(0, `Uploading ${Math.round(share * 100)}%`));
+    for (let errors = 0; ;) {
+      await pause(400);
+      let state;
+      try { state = await request(`/api/jobs/${job.job_id}`); errors = 0; }
+      catch (error) { if (++errors < 5) continue; throw error; } // a phone's network can blink
       if (state.status === "error") throw new Error(state.error);
       if (state.status === "done") {
         jobId = job.job_id;
@@ -285,13 +313,13 @@ $("form").addEventListener("submit", async (event) => {
         if (video === "rendering") awaitVideo(mine, job.job_id); // not awaited: results are usable now
         break;
       }
-      $("status").textContent = `${state.stage}${state.frames ? ` (${state.frames} frames)` : ""}…`;
+      progress(STEPS[state.stage] ?? 0, `${state.stage}${state.frames ? ` (${state.frames} frames)` : ""}…`);
     }
-    $("status").textContent = "";
     $("results").scrollIntoView({ behavior: "smooth" });
   } catch (error) {
     $("status").textContent = error.message;
   } finally {
+    progress(null);
     $("go").disabled = false;
   }
 });

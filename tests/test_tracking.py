@@ -75,28 +75,28 @@ def make_video(path, seconds, size="720x1280", rate=30):
     return path
 
 
-def test_frames_are_shrunk_and_capped_at_30_fps(tmp_path):
+def test_frames_are_shrunk_and_capped_at_15_fps(tmp_path):
     video = make_video(tmp_path / "fast.mp4", 2, rate=60)
     frames = list(pose.read_frames(video))
-    assert len(frames) == 60 and frames[0][1].shape[:2] == (540, 304)
-    assert np.diff([t for t, _ in frames]) == pytest.approx(1 / 30, abs=0.002)
+    assert len(frames) == 30 and frames[0][1].shape[:2] == (540, 304)
+    assert np.diff([t for t, _ in frames]) == pytest.approx(1 / 15, abs=0.002)
     picked = list(pose.read_frames(video, wanted=lambda i: i % 10 == 0))
     assert [t for t, _ in picked] == [t for t, _ in frames]
-    assert sum(f is not None for _, f in picked) == 6
+    assert sum(f is not None for _, f in picked) == 3
 
 
 def test_split_across_processes_from_a_thread(tmp_path, monkeypatch):
     monkeypatch.setenv("PERFECT_SHOT_WORKERS", "2")
     monkeypatch.setattr(pose, "STEADY_SHARE", 0.0)  # nobody is in the picture: split anyway
     monkeypatch.setattr(pose, "_pool", None)
-    video = make_video(tmp_path / "a.mp4", 4, "320x240")
+    video = make_video(tmp_path / "a.mp4", 8, "320x240")
     out, counts = [], []
     thread = threading.Thread(target=lambda: out.append(pose.extract_pose(video, progress=counts.append)))
     thread.start()
     thread.join(120)
     pose._pool.shutdown()
     seq = out[0]
-    assert len(seq.t) == 120 and not seq.valid.any() and np.diff(seq.t) == pytest.approx(1 / 30, abs=0.002)
+    assert len(seq.t) == 120 and not seq.valid.any() and np.diff(seq.t) == pytest.approx(1 / 15, abs=0.002)
     assert counts and counts[-1] == 120
 
 

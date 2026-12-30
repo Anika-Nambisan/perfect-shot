@@ -179,7 +179,7 @@ def draw_hud(frame, count: int, phase: str, elbow: float | None, knee: float | N
     x, y, height = (frame.shape[1] - width) // 2, int(10 * unit), int(64 * unit)
     pill(frame, x, y, width, height)
     show = lambda value: "--" if value is None else f"{value:.0f}\u00b0"
-    cells = (("REP", str(count), WHITE, 0.0, 0.16), ("PHASE", phase or "READY", WHITE if phase else MUTED, 0.16, 0.62),
+    cells = (("REP", str(count), WHITE, 0.0, 0.16), ("PHASE", phase or "READY", ORANGE if phase else MUTED, 0.16, 0.62),
              ("ELBOW", show(elbow), colours[0], 0.62, 0.81), ("KNEE", show(knee), colours[1], 0.81, 1.0))
     inner_x, inner = x + int(14 * unit), width - int(28 * unit)
     for label, value, colour, left, right in cells:

@@ -29,6 +29,10 @@ live camera (Rep-Counter)
 | Tailwind CSS, plain JavaScript | Mobile UI; Web Speech API for the voice coach |
 
 ## Following the shooter
+
+Before tracking, ffmpeg turns every clip into H.264 at 15 FPS with a longer side of at most 960 px, cut to the chosen
+range, so HEVC, VP9 and 4K footage all decode quickly. Models are loaded once per process and reused. On a Mac they run
+on the GPU (`PERFECT_SHOT_GPU=0` forces the CPU); GPU and CPU joints can differ where the shooter is hard to see.
 MediaPipe can report up to three people. A first pass looks at about 3 frames a second, links people from frame to
 frame by where their hips are, and picks the one whose wrist rises above their head (`app/tracking.py`; the live screen
 applies the same rules in `static/live/tracker.mjs`, keeping a separate shot detector for each person in view). Tapping a person overrides the choice. Each frame is then tracked

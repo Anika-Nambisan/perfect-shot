@@ -15,9 +15,10 @@ def analyze(source: str, workdir: Path, model, hand="right", angle="45", start=N
     shots holds one (features, sequence) pair per rep, in order.
     """
     notify = progress or (lambda stage, frames=None: None)
-    notify("Finding your pose")
     video, clip_start, clip_end, seq, reps, rejected = ingest.analyze_source(
-        source, workdir, hand, start, end, slowmo, lambda frames: notify("Finding your pose", frames), lock=lock)
+        source, workdir, hand, start, end, slowmo, lambda frames: notify("Tracking 3D pose", frames), lock=lock,
+        on_stage=notify)
+    notify("Scoring form")
     standards = baselines.load()
     shots = [(rep_metrics(seq, rep, hand), rep_sequence(seq, rep, hand)) for rep in reps]
     assessments = [coach.assess(features, sequence, angle, model, standards) for features, sequence in shots]

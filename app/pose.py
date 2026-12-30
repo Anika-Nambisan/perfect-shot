@@ -7,9 +7,12 @@ person on a crop, forwards and backwards from the tapped frame.
 """
 import multiprocessing
 import os
+import sys
 import threading
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FutureTimeout
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -24,7 +27,8 @@ from . import tracking
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "pose_landmarker_full.task"
 MAX_SIDE = 960
 MAX_HEIGHT = 540
-MAX_FPS = 30.0
+MAX_FPS = 15.0
+STALL_S = 300              # a tracking pass that takes this long has hung
 SCOUT_FPS = 3.0
 MIN_PARALLEL_FRAMES = 90   # shorter clips are not worth handing to other processes
 WARMUP = 10                # frames each process tracks before its own stretch, to settle
@@ -98,11 +102,60 @@ def read_frames(path, start: float | None = None, end: float | None = None,
 
 # ---- detection, in this process or a worker --------------------------------------------------------
 
-def _landmarker(people: int, video: bool):
-    return vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
-        base_options=mp_tasks.BaseOptions(model_asset_path=str(MODEL_PATH)),
-        running_mode=vision.RunningMode.VIDEO if video else vision.RunningMode.IMAGE,
-        num_poses=people))
+def _delegate():
+    """The GPU is about twice as fast on a Mac. Set PERFECT_SHOT_GPU=0 to use the CPU."""
+    gpu = sys.platform == "darwin" and os.environ.get("PERFECT_SHOT_GPU", "1") != "0"
+    return mp_tasks.BaseOptions.Delegate.GPU if gpu else mp_tasks.BaseOptions.Delegate.CPU
+
+
+def _create(people: int, video: bool):
+    def make(delegate):
+        return vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
+            base_options=mp_tasks.BaseOptions(model_asset_path=str(MODEL_PATH), delegate=delegate),
+            running_mode=vision.RunningMode.VIDEO if video else vision.RunningMode.IMAGE,
+            num_poses=people))
+
+    try:
+        return make(_delegate())
+    except Exception:  # no usable GPU, e.g. a headless session
+        return make(mp_tasks.BaseOptions.Delegate.CPU)
+
+
+class _Model:
+    """A loaded landmarker and, for video ones, the clock it has reached (it may only move forward)."""
+
+    def __init__(self, people: int, video: bool):
+        self.landmarker, self.video, self.clock = _create(people, video), video, -1
+
+
+_idle: dict = {}  # (people, video) -> loaded models waiting for their next use
+
+
+@contextmanager
+def _model(people: int, video: bool):
+    """Borrow a model, loading one only if none is waiting."""
+    waiting = _idle.setdefault((people, video), [])
+    model = waiting.pop() if waiting else _Model(people, video)
+    if video and model.clock >= 0:  # a blank frame makes it forget whoever it was following
+        model.clock += 1000
+        blank = np.zeros((256, 256, 3), np.uint8)
+        model.landmarker.detect_for_video(_mp_image(blank), model.clock)
+        model.clock += 1000
+    yield model
+    waiting.append(model)  # not reached after an error: a broken model is not reused
+
+
+def load_models() -> None:
+    """Load what one tracking process needs, ahead of the first video."""
+    if not MODEL_PATH.exists():
+        return
+    with _model(1, True), _model(1, True), _model(3, False) as scout:
+        scout.landmarker.detect(_mp_image(np.zeros((256, 256, 3), np.uint8)))
+
+
+def _start_worker() -> None:
+    cv2.setNumThreads(1)
+    load_models()
 
 
 def _cut(frame: np.ndarray, window):
@@ -134,14 +187,14 @@ def _scout(task: dict) -> dict:
     step, part, parts = task["step"], task["part"], task["parts"]
     mine = lambda i: i % step == 0 and (i // step) % parts == part
     samples, times, aspect = [], [], 1.0
-    with _landmarker(3, video=False) as landmarker:
+    with _model(3, False) as model:
         for i, (t, frame) in enumerate(read_frames(task["path"], task["start"], task["end"], wanted=mine)):
             times.append(t)
             if frame is None:
                 continue
             aspect = frame.shape[1] / frame.shape[0]
             people = [tracking.person(image, vis, task["hand"], aspect)
-                      for _, image, vis in _poses(landmarker.detect(_mp_image(frame)), (0.0, 0.0, 1.0, 1.0))]
+                      for _, image, vis in _poses(model.landmarker.detect(_mp_image(frame)), (0.0, 0.0, 1.0, 1.0))]
             samples.append((i, t, tracking.dedupe(people, aspect)))
     return {"samples": samples, "times": times, "aspect": aspect}
 
@@ -162,15 +215,21 @@ def _whereabouts(pose, aspect: float) -> tuple:
 
 
 class _Tracker:
-    """A single-person video tracker with its own clock."""
+    """A single-person video tracker on a borrowed model."""
 
     def __init__(self):
-        self.landmarker, self.clock = _landmarker(1, video=True), -1
+        self._loan = _model(1, True)
+        self.model = self._loan.__enter__()
+        self.base = self.model.clock + 1
 
     def __call__(self, frame: np.ndarray, t: float, window) -> list:
         crop, window = _cut(frame, window)
-        self.clock = max(int(t * 1000), self.clock + 1)
-        return _poses(self.landmarker.detect_for_video(_mp_image(crop), self.clock), window)
+        model = self.model
+        model.clock = max(self.base + int(t * 1000), model.clock + 1)
+        return _poses(model.landmarker.detect_for_video(_mp_image(crop), model.clock), window)
+
+    def close(self) -> None:
+        self._loan.__exit__(None, None, None)
 
 
 def _follow(task: dict, progress=None) -> list:
@@ -184,7 +243,7 @@ def _follow(task: dict, progress=None) -> list:
     report_from = max(first - OVERLAP, 0)
     begin = max(report_from - WARMUP, 0)
     needed = lambda i: i >= begin and (last is None or i < last)
-    out, spare, rescue = [], None, None
+    out, rescue = [], None
     main = _Tracker()
     frames = read_frames(task["path"], task["start"], task["end"], None, needed)
     try:
@@ -202,9 +261,9 @@ def _follow(task: dict, progress=None) -> list:
                 rescue = rescue or _Tracker()
                 found = _nearest(rescue(frame, t, window), where, aspect)
                 if found is None:  # several people in the crop: pick the one in the right place
-                    spare = spare or _landmarker(3, video=False)
                     crop, covered = _cut(frame, window)
-                    found = _nearest(_poses(spare.detect(_mp_image(crop)), covered), where, aspect)
+                    with _model(3, False) as spare:
+                        found = _nearest(_poses(spare.landmarker.detect(_mp_image(crop)), covered), where, aspect)
             if i >= report_from:
                 out.append((t, found))
                 if progress and len(out) % 15 == 0:
@@ -213,9 +272,7 @@ def _follow(task: dict, progress=None) -> list:
         frames.close()
         for item in (main, rescue):
             if item:
-                item.landmarker.close()
-        if spare:
-            spare.close()
+                item.close()
     return out
 
 
@@ -252,14 +309,15 @@ def _walk(frames, where, detector) -> list:
                 where = _whereabouts(found, aspect)
             out.append((t, found))
     finally:
-        tracker.landmarker.close()
+        tracker.close()
     return out
 
 
 def _follow_tap(path, start, end, tap, hand: str, progress=None) -> tuple[list, float]:
     """([(t, pose or None)] for every frame, aspect), following whoever is under tap = (x, y, t)."""
     before, after, where, aspect = [], [], None, 1.0
-    with _landmarker(3, video=False) as detector:
+    with _model(3, False) as model:
+        detector = model.landmarker
         def later(frames):
             for count, (t, frame) in enumerate(frames, 1):
                 if progress and count % 15 == 0:
@@ -303,7 +361,7 @@ def _executor() -> ProcessPoolExecutor:
         if _pool is None:
             # spawn: forking a process that holds MediaPipe or server threads can deadlock
             _pool = ProcessPoolExecutor(workers(), mp_context=multiprocessing.get_context("spawn"),
-                                        initializer=cv2.setNumThreads, initargs=(1,))
+                                        initializer=_start_worker)
         return _pool
 
 
@@ -321,10 +379,15 @@ def _run(function, tasks: list, done=lambda result: None) -> list:
         try:
             futures = {_executor().submit(function, task): k for k, task in enumerate(tasks)}
             results = [None] * len(tasks)
-            for future in as_completed(futures):
+            for future in as_completed(futures, timeout=STALL_S):
                 results[futures[future]] = future.result()
                 done(results[futures[future]])
             return results
+        except FutureTimeout:
+            with _pool_lock:
+                _pool.shutdown(wait=False, cancel_futures=True)
+                _pool = None
+            raise ValueError("Tracking stalled. Try a shorter clip.")
         except BrokenProcessPool:  # e.g. a caller that spawn cannot re-import: carry on alone
             with _pool_lock:
                 _pool = None

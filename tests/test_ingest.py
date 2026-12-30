@@ -1,3 +1,4 @@
+import cv2
 import functools
 import subprocess
 import threading
@@ -72,3 +73,21 @@ def test_download_section_with_bundled_ffmpeg(local_site, tmp_path, start, end, 
     folder.mkdir()
     times = [t for t, _ in read_frames(ingest.fetch(local_site, folder, start, end))]
     assert times[-1] - times[0] == pytest.approx(seconds, abs=0.2)
+
+
+@pytest.mark.parametrize("codec", ["libx265", "libvpx-vp9"])
+def test_phone_and_youtube_codecs_become_small_15_fps_h264(tmp_path, codec):
+    source = tmp_path / "in.mov" if codec == "libx265" else tmp_path / "in.webm"
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "lavfi",
+                    "-i", "color=c=gray:s=1080x1920:r=60:d=3", "-c:v", codec, "-pix_fmt", "yuv420p", str(source)],
+                   check=True)
+    out = ingest.normalize(source, tmp_path, 1.0, 3.0)
+    cap = cv2.VideoCapture(str(out))
+    assert cap.get(cv2.CAP_PROP_FPS) == 15 and cap.get(cv2.CAP_PROP_FRAME_COUNT) == 30
+    assert (cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) == (540, 960)
+
+
+def test_an_unreadable_video_gives_a_clear_error(tmp_path):
+    (tmp_path / "broken.mov").write_bytes(b"not a video")
+    with pytest.raises(ValueError, match="could not be read"):
+        ingest.normalize(tmp_path / "broken.mov", tmp_path)

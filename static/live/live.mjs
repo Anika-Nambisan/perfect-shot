@@ -158,7 +158,7 @@ function draw(video, points) {
   }
   const rim = session.rim;
   if (rim) {
-    ctx.strokeStyle = "#FFFFFF";
+    ctx.strokeStyle = "#FF4D00";
     ctx.lineWidth = 4;
     ctx.beginPath();
     ctx.moveTo(rim.x - rim.width / 2, rim.y);
@@ -167,7 +167,7 @@ function draw(video, points) {
   }
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   if (session.tap && performance.now() < session.tap.until) { // where the last tap landed
-    ctx.strokeStyle = "#FFFFFF";
+    ctx.strokeStyle = "#FF4D00";
     ctx.lineWidth = Math.max(width / 100, 4);
     ctx.beginPath();
     ctx.arc((1 - session.tap.x) * width, session.tap.y * height, width / 18, 0, 2 * Math.PI);
