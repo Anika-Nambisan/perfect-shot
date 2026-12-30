@@ -30,7 +30,7 @@ The model trains itself on first use, which takes about a minute.
 
 In Slump-Buster mode, a video file is analysed in the browser and never uploaded, unless the browser cannot read it.
 Tap yourself in the preview if other people are in view, and mark each shot **Make**, **Miss** or
-**Skip** under the results. Each label retrains the model in the background.
+**Skip** at the bottom of the results. Each label retrains the model in the background.
 
 ## Use it on your phone (live Rep-Counter)
 Phones only allow camera access over https, so run this on a computer on the same Wi-Fi:
@@ -44,13 +44,13 @@ There is no login, so only run it on a network you trust. Outdoor courts often h
 your laptop joins works too.
 
 Stand the phone upright with the selfie camera facing you, tap **Start Session**, allow the camera, and walk back during the
-countdown. For the 90° side view, first tap the left and right edges of the rim on screen. Turn the ringer and volume
+countdown. For the 90° Side (Preferred) view, first tap the left and right edges of the rim on screen. Turn the ringer and volume
 up so you can hear the coach.
 
 ## Ingest clips
 ```bash
-.venv/bin/python scripts/ingest_youtube.py "<youtube-url>" --label benchmark --start 0:12 --end 0:40 --angle front
-.venv/bin/python scripts/ingest_youtube.py my_makes.mov --label make --angle 45
+.venv/bin/python scripts/ingest_youtube.py "<youtube-url>" --label benchmark --start 0:12 --end 0:40 --angle front   # Under the Basket
+.venv/bin/python scripts/ingest_youtube.py my_makes.mov --label make --angle 45      # 45° Water Bottle
 ```
 `benchmark` clips shift the target windows; `make` and `miss` clips are saved to `data/real_shots/` and fine-tune the
 model. A label applies to every shot in the clip, so use `--start`/`--end` to keep makes and misses separate.

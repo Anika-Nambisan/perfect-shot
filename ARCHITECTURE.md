@@ -30,7 +30,7 @@ live camera (Rep-Counter)
 | OpenCV | Reads video (respecting phone rotation) and draws the skeleton |
 | NumPy | Geometry and smoothing |
 | PyTorch | The make-probability network |
-| yt-dlp + imageio-ffmpeg | YouTube download (video only, at most 480p, just the requested window) and H.264 output |
+| yt-dlp + imageio-ffmpeg | YouTube download (video only, 480p to 720p MP4 on landscape video, just the requested window) and H.264 output |
 | FastAPI + Uvicorn | Web server and job queue (one video at a time) |
 | Tailwind CSS, plain JavaScript | Mobile UI; Web Speech API for the voice coach |
 
@@ -57,7 +57,7 @@ cannot open or track the video, the page says so and uploads it instead.
 Uploaded results are shown as soon as they are scored; the replay video is drawn afterwards.
 
 ## Labels and retraining
-Each shot of a video, uploaded or analysed on the device, can be marked make or miss (and on the 90° live view it is judged automatically). The shot is saved
+Each shot of a video, uploaded or analysed on the device, can be marked make or miss (and on the 90° Side (Preferred) live view it is judged automatically). The shot is saved
 to `data/real_shots/` and the model retrains in the background, one run at a time, behind the Brier-score gate below.
 `PERFECT_SHOT_TRAINING=0` turns this off.
 
@@ -108,7 +108,7 @@ A shot is skipped, with a reason shown, if the arm or legs were hidden or the cl
 | Wrist path into release | Angle above horizontal of the line from the wrist 0.2 s before release to the wrist at release. This is the wrist, not the ball |
 | Peak elbow / knee speed | Fastest straightening, in degrees per second |
 | Leg drive to release | Time from the knees being halfway straight (where a smooth drive is fastest) to release |
-| Sideways drift | Largest horizontal movement of the trunk in the picture, in torso lengths. Front view and a still camera only |
+| Sideways drift | Largest horizontal movement of the trunk in the picture, in torso lengths. Under the Basket and a still camera only |
 | Elbow lift at release | Angle between trunk and upper arm |
 | Arm hitch | How far elbow speed drops and recovers during the stroke: 0 is one push |
 | Visibility | Average MediaPipe confidence in the joints used |
@@ -123,7 +123,7 @@ From dip to release, six signals (elbow, knee, hip and shoulder angles, wrist he
 to 24 evenly spaced steps: a 6 × 24 grid describing the shape of the motion. Its duration is kept separately.
 
 ## The baseline
-`config/baseline_standards.json` holds a target window per metric, separately for Front, 45° and 90° side.
+`config/baseline_standards.json` holds a target window per metric, separately for Under the Basket, 45° Water Bottle and 90° Side (Preferred).
 Shot mechanics have their own windows,
 all coaching conventions, which drive coaching cues but not the similarity score.
 
@@ -153,8 +153,8 @@ blended with the original: `weight = n / (n + 10)`. One rep moves a window 9% of
 * **LayerNorm** keeps the numbers in a steady range. **Dropout** switches off 20% of units while training so the
   network cannot lean on any one. A **residual block** adds its output to its input, so it only learns a correction.
 * **Size:** 19,505 learned numbers per network.
-* **Ensemble:** three networks with different random starts. Make % is their average; "model disagreement" is how far
-  apart they are. It is not a confidence interval about your real shooting.
+* **Ensemble:** three networks with different random starts. The AI Make Estimate is built on their average; the page says in
+  words how far apart they are. It is not a confidence interval about your real shooting.
 * **Calibration:** one "temperature" divides the outputs, chosen so that probabilities match simulated outcomes.
 * **Speed:** scoring one shot, including attribution, takes about 4 ms on an Apple M3.
 
@@ -167,6 +167,18 @@ and runs them through the same detector and feature code as real video.
 Outcomes follow a rule we wrote: about 65% makes for clean form, falling toward 8% with flaws, judged on the
 noise-free shot. **Until real shots are added, the network has only learned that rule.** Its output is a form score
 shaped like a probability, not a measured chance of scoring.
+
+**While real shots are scarce** the make % shown is not the network's output alone (`model.calibrate`). With
+`n` real makes and misses learned by the installed model (not benchmarks, simulated or counterfactual shots):
+
+    prior    = 0.08 + 0.57 * form_score / 100        (form score = similarity: 82 -> 55%)
+    w        = 0.25 + 0.75 * n / 50
+    make %   = w * network + (1 - w) * prior,  held within 15 points of the prior
+
+From 50 real shots it is the network's output unchanged, so the number can step when the fiftieth is learned.
+The prior and these constants are choices we made so that the two numbers on screen do not contradict each
+other. It is not a measured make rate, and no accuracy is claimed for it. The evaluation below and the
+retraining gate score the network itself, not this blend. "Model disagreement" is also the network's own.
 
 ### Validation results
 From `models/eval_report.json`, on 2,400 simulated shots not used in training (seed 7):
@@ -195,6 +207,13 @@ What these show, using a paired bootstrap:
 (one file per clip; ingesting a clip again replaces it). Training pre-trains on simulated shots, then fine-tunes each
 network on the real ones at a small learning rate, mixed with simulated shots so it does not forget the basics.
 Poorly visible shots count less.
+
+Each NBA or WNBA make is also paired with a **counterfactual miss**: the same rep with one of a dropped elbow
+(20–35° less extension), a shallow dip (knees 25–45° straighter) or a rushed release (35–50% quicker), applied
+to both its summary numbers and its motion. That these would miss is our assumption, so they count a third as
+much as a real shot. They are built in memory from whatever shots are being fitted, so in cross-validation a
+held-out make takes its counterfactual with it; they are never saved, counted or scored.
+`scripts/train.py --no-counterfactuals` leaves them out.
 
 With 50+ real shots from at least two clips, including makes and misses, the report adds real results from
 cross-validation grouped by clip, so a model is never tested on a clip it trained on. These score the fine-tuning
@@ -240,10 +259,10 @@ or two to the computer, which computes the measurements with the same Python cod
 the score. The browser's shot detector is a port of `app/events.py`; `tests/test_live.py` checks that both find the
 same shots. A release is confirmed about half a second after it happens.
 
-The result card shows the #1 cue, **make %** (the network's estimate, not a tracked result) and the similarity score
-as "% form". The colour of its status pill follows form only: green from 85, amber from 65, red below.
+The result card shows the #1 cue, the **Form Score** out of 100 (the similarity score) and, smaller, the **AI Make
+Estimate** (not a tracked result). The colour of its status pill follows form only: green from 85, amber from 65, red below.
 
-**Make tracking (90° side view only).** You tap both edges of the rim once. For 3.5 s after each release the app
+**Make tracking (90° Side (Preferred) only).** You tap both edges of the rim once. For 3.5 s after each release the app
 looks, in a box around the rim, for orange pixels that are moving. Seen above the rim and then below it within its
 width is a make; crossing beside it is a miss; anything else is **unsure**. You can correct any result in the session
 summary. Makes and misses are saved to `data/real_shots/` and used the next time the model is trained
@@ -256,7 +275,7 @@ summary. Makes and misses are saved to `data/real_shots/` and used the next time
   on a phone, so frame rate, speech, screen wake lock and the rim tap there are unverified.
 * Make tracking has only been unit-tested with made-up ball paths, never on real ball footage. A ball passing in
   front of the net can read as a make, and an orange shirt near the rim can confuse it.
-* From the 90° side you stand 6 m or more away and appear small, so form readings there are less trustworthy.
+* From the 90° Side (Preferred) spot you stand 6 m or more away and appear small, so form readings there are less trustworthy.
 * Choosing the shooter in a crowd is unreliable for small, distant players: on one courtside clip the track still
   drifted to a coach or a seated man late on. Tap-to-lock results can depend on the moment you tap.
 * In live mode with a crowd in view, a bystander who raises an arm can take the lock and a shot goes uncounted (seen on
@@ -266,5 +285,5 @@ summary. Makes and misses are saved to `data/real_shots/` and used the next time
   catches damage it can measure, and checks real shots only once there are 50.
 * The subject needs to be large in frame. At about 190 pixels tall, elbow angles were off by around 20°.
 * A catch above the head followed by a full arm extension could count as a rep.
-* Front-on views make elbow and knee angles less reliable, since they bend mostly in depth.
+* Under the Basket views make elbow and knee angles less reliable, since they bend mostly in depth.
 * Jobs live in memory and there is no login: intended for local or single-user use.

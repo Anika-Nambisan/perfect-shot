@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Train on simulated shots, fine-tune on data/real_shots/, and write models/eval_report.json.
 
+Each NBA/WNBA make is paired with a counterfactual miss (the same rep with a dropped elbow, shallow dip
+or rushed release) for fine-tuning only; --no-counterfactuals leaves them out. They are never saved,
+counted as real shots or used to score the model.
+
 The installed model is kept if the new one has a worse Brier score. --force installs it anyway.
 
 --smoke-test is a quick end-to-end check for CI on a tiny simulated set. It writes to a temporary
@@ -25,8 +29,8 @@ def smoke_test(out: Path) -> list[str]:
     for stale in (path, report_path):  # so a leftover cannot pass for this run's output
         stale.unlink(missing_ok=True)
     shot = synthetic.measure(synthetic.trajectory(synthetic.Shot(), angle="45"))
-    for clip, label in (("smoke-a", "make"), ("smoke-b", "miss")):  # exercises fine-tuning too
-        realdata.save(clip, [label] * 4, "45", [shot] * 4, out / "real_shots")
+    for clip, label, league in (("smoke-a", "make", "WNBA"), ("smoke-b", "miss", "user")):
+        realdata.save(clip, [label] * 4, "45", [shot] * 4, out / "real_shots", league=league)
 
     model.gated_train(path=path, real=realdata.load(out / "real_shots"), samples=800, epochs=2,
                       compare=False, cache_dir=out)
@@ -40,8 +44,11 @@ def smoke_test(out: Path) -> list[str]:
     probability, _ = loaded.predict(*shot, "45")
     if not 0 <= probability <= 1:
         problems.append(f"the reloaded model predicts {probability}")
-    if "synthetic_test" not in json.loads(report_path.read_text()):
+    saved = json.loads(report_path.read_text())
+    if "synthetic_test" not in saved:
         problems.append(f"{report_path.name} has no test scores")
+    if saved.get("training", {}).get("counterfactual_misses") != 4:  # one per WNBA make
+        problems.append("counterfactual misses were not paired with the WNBA makes")
     return problems
 
 
@@ -59,6 +66,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--no-counterfactuals", action="store_true", help="fine-tune on real shots only")
     parser.add_argument("--out", type=Path, help="where --smoke-test writes (default: a temporary directory)")
     args = parser.parse_args()
     if args.out and not args.smoke_test:
@@ -68,7 +76,7 @@ def main() -> int:
             parser.error("--out must be outside models/ and data/")
         return run_smoke_test(args.out)
 
-    accepted, report = model.gated_train(force=args.force)
+    accepted, report = model.gated_train(force=args.force, counterfactuals=not args.no_counterfactuals)
     print(json.dumps(report, indent=2))
     print(f"Saved {model.MODEL_PATH}" if accepted else "NOT saved: " + "; ".join(report["gate"]["problems"]))
     return 0 if accepted else 3

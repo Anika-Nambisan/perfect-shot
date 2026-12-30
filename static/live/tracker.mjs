@@ -1,5 +1,5 @@
 // Which of several people is the shooter, live. The same rules as app/tracking.py:
-// follow people by their hips, and lock on to the one whose wrist rises above their head.
+// follow people by their hips, and lock on to the one who takes the ball up, else whose wrist rises above their head.
 const RAISE_LIFT = 0.2; // the wrist this far above the nose (in torso lengths) is a raised arm
 const LINK_REACH = 1.0; // torso lengths a hip may move between frames...
 const LINK_SPEED = 3.0; // ...plus this many per second in between
@@ -7,6 +7,8 @@ const LINK_GAP_S = 1.5; // unseen for longer than this and the person is forgott
 const TAKEOVER_AFTER_S = 8; // the locked player has not shot for this long...
 const TAKEOVER_MARGIN = 0.5; // ...and someone else reaches this much higher
 const TAP_WAIT_S = 1;
+const BALL_BEFORE_S = 1.2; // a ball seen this long before an arm goes up belongs to that shot's dip
+const BALL_MOVED = 0.3; // torso lengths a held ball travels on the way up; an orange sign stays put
 const WRIST = { left: 15, right: 16 };
 
 export function person(pose, hand, aspect) {
@@ -24,6 +26,7 @@ export function person(pose, hand, aspect) {
     box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
     lift: visibility(wrist) > 0.5 ? (points[0].y - points[wrist].y) / torso : null,
     score: points.reduce((sum, _, j) => sum + visibility(j), 0) / points.length,
+    ball: pose.ball ?? null, // {x, y} of a ball in their hands, see ball.mjs
   };
 }
 
@@ -93,7 +96,10 @@ export class ShooterLock {
     });
     for (const item of found) {
       if (!item.track) {
-        item.track = { id: this.nextId++, previous: null, peak: 0, raising: false, raisedAt: -Infinity };
+        item.track = {
+          id: this.nextId++, previous: null, peak: 0, raising: false, raisedAt: -Infinity,
+          balls: [], riseStart: 0, heldAt: -Infinity, // ball sightings, and when they last took the ball up
+        };
         this.tracks.push(item.track);
       }
       this.update(item.track, item.person, t);
@@ -104,10 +110,20 @@ export class ShooterLock {
   update(track, now, t) {
     const { previous } = track, { lift } = now;
     if (lift === null || lift <= RAISE_LIFT) track.raising = false;
-    else if (!track.raising) track.raising = Boolean(previous && t - previous.t <= 1 && lift > previous.lift);
+    else if (!track.raising) {
+      track.raising = Boolean(previous && t - previous.t <= 1 && lift > previous.lift);
+      if (track.raising) track.riseStart = t;
+    }
+    if (now.ball) track.balls.push({ t, at: [now.ball.x, now.ball.y], low: lift === null || lift <= RAISE_LIFT });
+    while (track.balls.length && t - track.balls[0].t > 3 * BALL_BEFORE_S) track.balls.shift();
     if (track.raising) {
       track.peak = Math.max(track.peak, lift);
       track.raisedAt = t;
+      // Held below the head just before, and moving with them: someone reaching for a rebound has no
+      // ball until their arms are already up.
+      const seen = track.balls.filter((ball) => ball.t >= track.riseStart - BALL_BEFORE_S);
+      const moved = BALL_MOVED * now.torso;
+      if (seen.some((a) => a.low && seen.some((b) => this.distance(a.at, b.at) > moved))) track.heldAt = t;
     }
     track.previous = lift === null ? null : { t, lift };
     track.person = now;
@@ -135,7 +151,12 @@ export class ShooterLock {
     const raising = found.filter((item) => item.track.raising)
       .sort((a, b) => b.person.lift - a.person.lift)[0];
     const locked = this.lockedTrack;
-    if (raising && (!locked || (!this.byTap && raising.track !== locked
+    // The one person taking the ball up, if there is exactly one.
+    const holders = found.filter((item) => item.track.raising && item.track.heldAt === t);
+    const holder = holders.length === 1 ? holders[0] : null;
+    if (holder && !this.byTap && holder.track !== locked && !(locked && t - locked.heldAt <= TAKEOVER_AFTER_S)) {
+      this.lockedTrack = holder.track;
+    } else if (raising && (!locked || (!this.byTap && raising.track !== locked
       && t - locked.raisedAt > TAKEOVER_AFTER_S && raising.person.lift > locked.peak + TAKEOVER_MARGIN))) {
       this.lockedTrack = raising.track;
     }

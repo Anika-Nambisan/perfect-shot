@@ -86,10 +86,9 @@ def test_download_section_with_bundled_ffmpeg(local_site, tmp_path, monkeypatch,
     assert white == pytest.approx(3.0 - (start or 0.0), abs=0.1)
 
 
-def test_downloads_are_480p_video_only_and_fetch_just_the_window(tmp_path):
+def test_downloads_are_480p_to_720p_video_only_and_fetch_just_the_window(tmp_path):
     options = ingest.download_options(tmp_path, 12.0, 20.0)
-    assert options["format"] == ("bestvideo[height<=480][ext=mp4]/best[height<=480][ext=mp4]"
-                                 "/best[height<=480]")
+    assert options["format"] == "bestvideo[height>=480][height<=720][ext=mp4]/best[height<=720][ext=mp4]"
     assert list(options["download_ranges"]({}, None)) == [{"start_time": 12.0, "end_time": 20.0}]
     assert options["force_keyframes_at_cuts"]
     assert "download_ranges" not in ingest.download_options(tmp_path, None, None)

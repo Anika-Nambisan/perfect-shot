@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildResult, findShots, parseTime, poseAt, repAt, sampleTimes, shotPayload } from "../static/device.mjs";
+import { buildResult, findShots, parseTime, poseAt, sampleAt, sampleTimes, shotPayload } from "../static/device.mjs";
 
 // A shot sequence from tests/synth.py on stdin, as the browser's landmarker would report it.
 const { frames } = JSON.parse(readFileSync(process.env.SHOTS, "utf8"));
@@ -82,9 +82,6 @@ test("the result has the server's shape, in video time", () => {
   assert.deepEqual(result.summary, { count: 2, make_probability: 51, similarity: 80, recurring: { text: "Legs first" } });
   assert.equal(result.message, null);
   assert.ok(!("recurring" in result.reps[0]));
-  assert.equal(repAt(result.reps, 6.9, 2), null);
-  assert.equal(repAt(result.reps, 9.9, 2).number, 1);
-  assert.equal(repAt(result.reps, 10.1, 2), null);
 });
 
 test("a long slow-motion shot is thinned to what the server accepts", () => {
@@ -103,4 +100,19 @@ test("the skeleton is interpolated between samples and hidden across gaps", () =
   assert.equal(poseAt(path, 0.5), null);
   assert.equal(poseAt(path, 1.0)[0].x, 5);
   assert.equal(poseAt(path, 3), null);
+});
+
+test("every sample carries the angles, phase and shot count the replay shows", () => {
+  const { path, events } = findShots(samples(), options);
+  const at = (t) => sampleAt(path, t);
+  events.forEach((e, k) => {
+    assert.equal(at(e.tDip).phase, "DIP");
+    assert.equal(at(e.tSet + 0.02).rep, k);
+    assert.equal(at(e.tRelease).phase, "RELEASE");
+    assert.equal(at(e.tRelease).count, k + 1);
+  });
+  assert.deepEqual([at(0).phase, at(0).count, at(0).rep], ["", 0, null]);
+  assert.ok(at(events[0].tDip).knee < 130 && at(events[0].tRelease).elbow > 150);
+  assert.ok(path.some((s) => s.phase === "SET") && path.some((s) => s.phase === "FOLLOW-THROUGH"));
+  assert.equal(at(-1), path[0]);
 });

@@ -27,6 +27,7 @@ async function refreshModel() {
   if (known) {
     $("modelpill").textContent = `Model: ${model.real_shots} real ${model.real_shots === 1 ? "shot" : "shots"} learned${model.training ? " · learning…" : ""}`;
   }
+  $("learned").textContent = known ? $("modelpill").textContent : "";
   showOutcomesCard();
   if (model?.training) modelTimer = setTimeout(refreshModel, 4000);
 }
@@ -91,14 +92,15 @@ $("lockclear").addEventListener("click", () => setLock(null));
 new ResizeObserver(paintLock).observe(preview);
 
 const HINTS = {
-  "90": "Side on, far enough back that you and the rim both fit.",
-  "45": "Phone against a bottle, 45° to your side.",
-  front: "Phone at the hoop base, facing you.",
+  "90": "90° Side (Preferred): side on, far enough back that you and the rim both fit.",
+  "45": "45° Water Bottle: phone against a bottle, 45° to your side.",
+  front: "Under the Basket: phone at the hoop base, facing you.",
 };
 
 onSettingsChange(() => {
   refreshModel();
   const live = settings.mode === "reps";
+  $("setup").classList.toggle("hidden", !live); // Slump-Buster keeps hand and angle inside its form
   $("livepanel").classList.toggle("hidden", !live);
   $("form").classList.toggle("hidden", live);
   if (!live) { $("summary").classList.add("hidden"); stopLive(); }
@@ -106,35 +108,73 @@ onSettingsChange(() => {
   if (live) $("results").classList.replace("flex", "hidden");
   else if (result) $("results").classList.replace("hidden", "flex");
   $("anglehint").textContent = HINTS[settings.angle];
-  $("hint").textContent = "Upload a video or paste a link. You get a skeleton replay and the one thing to fix.";
 });
 
 const format = (value, unit) => unit === "deg" ? `${Math.round(value)}°` : unit === "s" ? `${value.toFixed(2)}s`
   : unit === "score" ? value.toFixed(2) : `${value.toFixed(2)}×`;
 
-function showMetrics(rep) {
-  document.querySelectorAll("#replist .rep-row").forEach((row) => row.setAttribute("aria-current", row.dataset.number === String(rep.number)));
-  const box = $("metrics");
-  box.replaceChildren(element("h2", "label", `Rep ${rep.number} measurements`));
+// One shot's measurements against their targets.
+function measurements(rep) {
   const rows = [...Object.entries(rep.metrics), ["mechanics"], ...Object.entries(rep.mechanics)];
-  for (const [key, m] of rows) {
-    if (!m) {
-      box.append(element("h2", "label pt-3", "Shot mechanics"));
-      continue;
-    }
+  return rows.map(([key, m]) => {
+    if (!m) return element("h4", "label pt-2", "Shot mechanics");
     const row = element("div", "flex items-start justify-between gap-3 border-t border-line pt-3");
     const left = element("div", "");
     const shaky = result.angle === "front" && (key === "elbow_release" || key === "knee_dip");
-    left.append(element("div", "font-semibold", m.label),
+    left.append(element("div", "text-sm font-semibold", m.label),
       element("div", "text-xs text-slate",
-        `target ${format(m.window[0], m.unit)} – ${format(m.window[1], m.unit)} · ${m.source}${shaky ? " · less reliable from the front" : ""}`));
+        `target ${format(m.window[0], m.unit)} – ${format(m.window[1], m.unit)} · ${m.source}${shaky ? " · less reliable from under the basket" : ""}`));
     const right = element("div", "shrink-0 whitespace-nowrap text-right");
     const delta = m.delta === 0 ? "in range" : `${m.delta > 0 ? "+" : "−"}${format(Math.abs(m.delta), m.unit)}`;
     right.append(element("div", "hero text-xl", format(m.value, m.unit)),
       element("div", `text-sm font-semibold ${m.delta === 0 ? "text-go" : "text-warn"}`, delta));
     row.append(left, right);
-    box.append(row);
-  }
+    return row;
+  });
+}
+
+// A shot's row, which opens in place to show its cue and measurements.
+function shotCard(rep, open) {
+  const card = element("div", "shot");
+  const button = element("button", "rep-row flex min-h-12 w-full items-center gap-3 rounded-[18px] px-4 py-2 text-left text-sm tabular-nums");
+  const panel = element("div", "shot-panel");
+  const clip = element("div", "min-h-0 overflow-hidden");
+  const body = element("div", "flex flex-col gap-3 px-4 pt-1 pb-4");
+  button.type = "button";
+  button.id = `shot-${rep.number}`;
+  button.dataset.number = rep.number;
+  panel.id = `${button.id}-detail`;
+  panel.setAttribute("role", "region");
+  panel.setAttribute("aria-labelledby", button.id);
+  button.setAttribute("aria-controls", panel.id);
+  button.setAttribute("aria-expanded", open);
+  const chevron = element("span", "chevron", "");
+  chevron.setAttribute("aria-hidden", "true");
+  button.append(element("span", "flex-1 font-semibold", `${rep.number}. ${rep.fix.cue}`),
+    element("span", "shrink-0", `${rep.similarity} / 100`), chevron);
+  body.append(element("p", "font-semibold", rep.fix.text),
+    element("p", "text-xs text-slate", `AI Make Estimate for this shot: ${rep.make_probability}%`),
+    ...measurements(rep));
+  clip.append(body);
+  panel.append(clip);
+  button.addEventListener("click", () => {
+    const opening = button.getAttribute("aria-expanded") !== "true";
+    button.setAttribute("aria-expanded", opening);
+    if (!opening) return;
+    document.querySelectorAll("#replist .rep-row").forEach((row) => row.setAttribute("aria-current", row === button));
+    $("video").currentTime = rep.dip_time;
+  });
+  card.append(button, panel);
+  return card;
+}
+
+// The three models' spread, in words.
+const agreement = (spread) => spread <= 5 ? "The AI's models agree closely on this one."
+  : spread <= 12 ? "The AI's models differ a little on this one." : "The AI's models disagree, so treat this as a rough guess.";
+
+function sampleNote({ real_makes, real_misses }) {
+  const shots = real_makes + real_misses;
+  return `Learned from ${shots} real ${shots === 1 ? "shot" : "shots"}${shots < 50 ? "; mostly based on your form until 50 real shots" : ""}.`;
 }
 
 function show(data) {
@@ -147,32 +187,27 @@ function show(data) {
   const notes = [data.notice, data.message].filter(Boolean).join(" ");
   $("message").textContent = notes;
   $("message").classList.toggle("hidden", !notes);
-  for (const id of ["scoreboard", "fix", "metrics"]) $(id).classList.toggle("hidden", !has);
-  $("replist").classList.toggle("hidden", !several);
-  $("replist").classList.toggle("flex", several);
+  for (const id of ["scoreboard", "fix"]) $(id).classList.toggle("hidden", !has);
+  $("replist").classList.toggle("hidden", !has);
+  $("replist").classList.toggle("flex", has);
   $("rejected").replaceChildren(...data.rejected.map((r) => element("li", "", `Skipped a shot at ${r.time}s: ${r.reason}`)));
   const model = data.model;
-  $("disclaimer").textContent = `Make probability is a form-based estimate, not a tracked result. Model trained on ${model.synthetic_reps} synthetic reps plus ${model.real_makes} real makes and ${model.real_misses} real misses.`;
+  $("disclaimer").textContent = `The AI Make Estimate is not a tracked result. Model trained on ${model.synthetic_reps} synthetic reps plus ${model.real_makes} real makes and ${model.real_misses} real misses.`;
   showOutcomes(data);
-  if (!has) return;
+  if (!has) { $("replist").replaceChildren(); return; }
 
   const summary = data.summary;
   $("make").textContent = `${several ? summary.make_probability : first.make_probability}%`;
   $("similarity").textContent = several ? summary.similarity : first.similarity;
+  $("scorenote").textContent = several ? `Average of ${data.reps.length} shots` : "";
+  $("samples").textContent = sampleNote(model);
   const spread = several ? Math.round(data.reps.reduce((sum, r) => sum + r.uncertainty, 0) / data.reps.length) : first.uncertainty;
-  $("spread").textContent = `±${spread} model disagreement`;
+  $("spread").textContent = agreement(spread);
   const flaw = several ? summary.recurring : null;
   $("fixlabel").textContent = flaw ? "#1 recurring flaw" : "#1 fix";
   $("fixtext").textContent = flaw ? `${flaw.text} (${flaw.count} of ${flaw.total} shots)` : first.fix.text;
-  $("replist").replaceChildren(element("h2", "label", "Shots (tap for detail)"), ...data.reps.map((rep) => {
-    const button = element("button", "pill-button rep-row flex min-h-11 items-center justify-between gap-2 rounded-full bg-charcoal px-4 text-left text-sm tabular-nums");
-    button.type = "button";
-    button.dataset.number = rep.number;
-    button.append(element("span", "font-semibold", `${rep.number}. ${rep.fix.cue}`), element("span", "", `${rep.make_probability}%`));
-    button.addEventListener("click", () => { showMetrics(rep); $("video").currentTime = rep.dip_time; });
-    return button;
-  }));
-  showMetrics(first);
+  // A single shot starts open; several start closed, so the list can be scanned.
+  $("replist").replaceChildren(element("h2", "label", "Shots (tap for detail)"), ...data.reps.map((rep) => shotCard(rep, !several)));
 }
 
 // ---- shot outcomes -------------------------------------------------------------------------------
@@ -182,7 +217,14 @@ function showOutcomesCard() {
   const show = Boolean(result?.reps.length) && model?.enabled !== false;
   $("outcomes").classList.toggle("hidden", !show);
   $("outcomes").classList.toggle("flex", show);
+  $("jump").classList.toggle("hidden", !show);
 }
+
+$("jump").addEventListener("click", () => {
+  const smooth = !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  $("outcomes").focus({ preventScroll: true });
+  $("outcomes").scrollIntoView({ behavior: smooth ? "smooth" : "auto" });
+});
 
 function outcomeRow(job, rep, index) {
   const row = element("div", "flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3");
@@ -223,8 +265,7 @@ function outcomeRow(job, rep, index) {
 }
 
 function showOutcomes(data) {
-  $("outcomes").replaceChildren(element("h2", "label", "Shot outcome (helps the model learn)"),
-    ...data.reps.map((rep, index) => outcomeRow(jobId, rep, index)));
+  $("outcomerows").replaceChildren(...data.reps.map((rep, index) => outcomeRow(jobId, rep, index)));
   showOutcomesCard();
 }
 

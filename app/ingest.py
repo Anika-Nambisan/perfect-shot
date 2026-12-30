@@ -17,8 +17,9 @@ YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", 
 LABELS = ("benchmark", "make", "miss")
 MAX_DOWNLOAD_S = 600
 TRANSCODE_TIMEOUT_S = 180
-# Video only, never above 480p: nothing here listens to the audio, and larger streams are slow to fetch.
-YOUTUBE_FORMAT = "bestvideo[height<=480][ext=mp4]/best[height<=480][ext=mp4]/best[height<=480]"
+# Video only (nothing here listens to the audio), 480p to 720p: smaller streams are too blurry to track,
+# larger ones are slow to fetch.
+YOUTUBE_FORMAT = "bestvideo[height>=480][height<=720][ext=mp4]/best[height<=720][ext=mp4]"
 
 
 def parse_time(value) -> float | None:

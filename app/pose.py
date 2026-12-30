@@ -23,6 +23,7 @@ from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision
 
 from . import tracking
+from .ball import held_ball
 
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "pose_landmarker_full.task"
 MAX_SIDE = 960
@@ -193,8 +194,10 @@ def _scout(task: dict) -> dict:
             if frame is None:
                 continue
             aspect = frame.shape[1] / frame.shape[0]
-            people = [tracking.person(image, vis, task["hand"], aspect)
-                      for _, image, vis in _poses(model.landmarker.detect(_mp_image(frame)), (0.0, 0.0, 1.0, 1.0))]
+            poses = _poses(model.landmarker.detect(_mp_image(frame)), (0.0, 0.0, 1.0, 1.0))
+            people = [tracking.person(image, vis, task["hand"], aspect) for _, image, vis in poses]
+            if len(people) > 1:  # who has the ball only matters when there is a choice
+                people = [replace(p, ball=held_ball(frame, image, vis)) for p, (_, image, vis) in zip(people, poses)]
             samples.append((i, t, tracking.dedupe(people, aspect)))
     return {"samples": samples, "times": times, "aspect": aspect}
 
@@ -406,7 +409,7 @@ def _plan(samples: list, times: list, aspect: float) -> dict | None:
     if not tracking.is_crowd(samples):
         return None
     track = tracking.choose(samples, aspect)
-    if not track or not tracking.confident(track, samples):
+    if not track or not tracking.confident(track, samples, aspect):
         return None
     where = tracking.expected(track, times)
     return {"where": where, "windows": tracking.windows(where, times, aspect)}

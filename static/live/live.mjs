@@ -1,6 +1,7 @@
 // Hands-free rep counting from the selfie camera.
 import { element, request, say, settings } from "../settings.mjs";
 import { toNormalised } from "../tap.mjs";
+import { heldBall } from "./ball.mjs";
 import { RepDetector } from "./detector.mjs";
 import { createLandmarkers } from "./pose.mjs";
 import { findBall, MakeJudge, WINDOW_S } from "./rim.mjs";
@@ -11,6 +12,7 @@ const FLASH_MS = 2600, LEAVE_MS = 300;
 // Tracking three people costs about 3x as much as one, so only do it while others are in view.
 const PEOPLE_CHECK_MS = 1000, CROWD_HOLD_MS = 3000;
 const JOINT_COLOUR_MS = 4000; // how long the skeleton shows how the last shot went
+const BALL_CHECK_MS = 100; // how often to look for who has the ball, while there is a choice
 const $ = (id) => document.getElementById(id);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -96,11 +98,13 @@ function flash(parts, ms = FLASH_MS) {
   clearTimeout(flash.leave);
   box.className = "flash";
   box.replaceChildren(card);
-  if (!ms) return;
-  flash.timer = setTimeout(() => {
-    box.classList.add("leaving");
-    flash.leave = setTimeout(() => box.classList.add("hidden"), LEAVE_MS);
-  }, ms);
+  if (ms) {
+    flash.timer = setTimeout(() => {
+      box.classList.add("leaving");
+      flash.leave = setTimeout(() => box.classList.add("hidden"), LEAVE_MS);
+    }, ms);
+  }
+  return card;
 }
 
 function hideFlash() {
@@ -181,6 +185,17 @@ function markRim() {
   });
 }
 
+// ---- who has the ball ----------------------------------------------------------------------------
+// The frame is copied off the video once, however many people are then looked at.
+const still = document.createElement("canvas");
+function findBalls(video, people) {
+  const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+  still.width = Math.round(video.videoWidth * scale);
+  still.height = Math.round(video.videoHeight * scale);
+  still.getContext("2d", { willReadFrequently: true }).drawImage(video, 0, 0, still.width, still.height);
+  for (const person of people) person.ball = heldBall(still, person.landmarks, still.width, still.height);
+}
+
 // ---- make tracking ------------------------------------------------------------------------------
 const patch = document.createElement("canvas");
 function watchRim(video, t) {
@@ -253,8 +268,12 @@ async function handle(event) {
     if (rep.result) sendResult(rep);
     if (session !== current) return; // stopped while this shot was being scored
     const colour = colourFor(scored.similarity);
-    flash([["title", title], [`status status-${colour}`, STATUS[colour]], ["cue", scored.fix.cue],
-      ["number", `${scored.make_probability}%`], ["note", `Make %  ·  ${scored.similarity}% form`]]);
+    const card = flash([["title", title], [`status status-${colour}`, STATUS[colour]], ["cue", scored.fix.cue],
+      ["number", `${scored.similarity}`], ["note", "Form Score"],
+      ["note", `AI Make Estimate ${scored.make_probability}%`]]);
+    const outOf = element("span", "", " / 100"); // smaller, so the score stays on one line of a phone
+    outOf.style.fontSize = "0.35em";
+    card.querySelector(".flash-number").append(outOf);
     say(`${rep.number}. ${scored.fix.cue}`);
   } catch (error) {
     console.warn(error.message);
@@ -288,6 +307,10 @@ function loop() {
     session.aspect = video.videoWidth / video.videoHeight;
     session.lockOn.aspect = session.aspect;
     const people = (pose.landmarks ?? []).map((landmarks, i) => ({ landmarks, worldLandmarks: pose.worldLandmarks[i] }));
+    if (people.length > 1 && !session.lockOn.byTap && now >= session.ballAt) {
+      session.ballAt = now + BALL_CHECK_MS;
+      findBalls(video, people);
+    }
     const counting = session.tracking && !session.done;
     if (!counting) session.detectors.clear();
     const event = feedReps(session.detectors, session.lockOn, people, now / 1000, () => new RepDetector(session.hand));
@@ -308,7 +331,7 @@ async function start() {
     id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(""),
     hand: settings.hand, angle: settings.angle, target: settings.target,
     reps: [], judges: [], rim: null, tracking: false, done: false, recurring: null,
-    detectors: new Map(), seen: [], checkAt: 0, crowdUntil: 0,
+    detectors: new Map(), seen: [], checkAt: 0, crowdUntil: 0, ballAt: 0,
     lockOn: new ShooterLock(settings.hand),
   };
   $("livefps").textContent = "";
@@ -415,7 +438,7 @@ function summary(done, words) {
   box.replaceChildren(
     element("h2", "label", "Session summary"),
     element("p", "hero text-4xl", `${done.reps.length} ${done.reps.length === 1 ? "rep" : "reps"}`),
-    element("p", "hero text-xl tabular-nums", scored.length ? `${mean("make_probability")}% make · ${mean("similarity")}% form` : ""),
+    element("p", "hero text-xl tabular-nums", scored.length ? `Form Score ${mean("similarity")} / 100 · AI Make Estimate ${mean("make_probability")}%` : ""),
     element("p", "text-[17px] text-slate", words),
   );
   if (done.angle === "90" && scored.length) {
@@ -425,7 +448,7 @@ function summary(done, words) {
     const row = element("div", "flex min-h-12 items-center justify-between gap-2 border-t border-line pt-3 text-sm");
     row.append(element("span", "font-semibold", `${rep.number}. ${rep.assessment?.fix.cue ?? "No score"}`));
     const right = element("div", "flex items-center gap-2");
-    right.append(element("span", "tabular-nums", rep.assessment ? `${rep.assessment.make_probability}%` : ""));
+    right.append(element("span", "tabular-nums", rep.assessment ? `Form ${rep.assessment.similarity}` : ""));
     if (done.angle === "90" && rep.id !== undefined) {
       const toggle = element("button", "pill-button min-h-11 rounded-full bg-charcoal px-4 font-semibold", RESULT_LABEL[rep.result]);
       toggle.addEventListener("click", async () => {

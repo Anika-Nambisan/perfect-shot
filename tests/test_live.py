@@ -7,7 +7,8 @@ from pathlib import Path
 import numpy
 import pytest
 
-from app.events import detect
+from app import overlay
+from app.events import detect, signals
 from tests.synth import make_shots
 
 RUNNER = Path(__file__).parent / "run_detector.mjs"
@@ -160,6 +161,33 @@ def test_on_device_analysis_logic(tmp_path):
     result = subprocess.run([node, "--test", str(RUNNER.parent / "device.test.mjs")], capture_output=True, text=True,
                             env={**os.environ, "SHOTS": str(shots)})
     assert result.returncode == 0, result.stdout[-3000:]
+
+
+@pytest.mark.parametrize("kwargs,hand", [
+    (dict(dips=(1.5, 5.0), fps=15), "right"),
+    (dict(dips=(1.5,), fps=15, hand="left", noise=0.008, seed=2), "left"),
+])
+def test_replay_readouts_match_the_server_overlay(kwargs, hand):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    seq, reps, _ = detect(make_shots(**kwargs), hand)
+    script = ("import { readFileSync } from 'node:fs';"
+              f"import {{ smooth }} from '{(RUNNER.parent.parent / 'static/live/detector.mjs').as_uri()}';"
+              f"import {{ readouts }} from '{(RUNNER.parent.parent / 'static/device.mjs').as_uri()}';"
+              "const { frames, reps, hand } = JSON.parse(readFileSync(0, 'utf8'));"
+              "console.log(JSON.stringify(readouts(smooth(frames), reps, hand)));")
+    marks = [{"tDip": r.t_dip, "tSet": r.t_set, "tRelease": r.t_release} for r in reps]
+    out = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=True,
+                         input=json.dumps({"hand": hand, "reps": marks,
+                                           "frames": frames(make_shots(**kwargs))}))
+    shown = json.loads(out.stdout)
+    assert reps and [s["phase"] for s in shown] == overlay.phases(seq, reps, hand)
+    assert [s["rep"] for s in shown] == overlay.rep_spans(seq, reps, overlay.phases(seq, reps, hand))
+    assert [s["count"] for s in shown] == [sum(r.release <= i for r in reps) for i in range(len(seq.t))]
+    sig = signals(seq, hand)
+    for joint in ("elbow", "knee"):
+        assert [s[joint] for s in shown] == pytest.approx(sig[joint].tolist(), abs=0.5)
 
 
 # ---- videos analysed on the device -------------------------------------------------------------

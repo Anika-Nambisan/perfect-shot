@@ -1,5 +1,6 @@
 """Turn measurements into make %, similarity score and the one thing to fix."""
 from . import baseline as baselines
+from .model import calibrate
 
 # (spoken cue, full coaching line) for a value below / above its window.
 CUES = {
@@ -52,11 +53,13 @@ def assess(features: dict, sequence, angle: str, model, baseline: dict) -> dict:
     comparison = baselines.compare(features, angle, baseline)
     mechanics = baselines.compare_mechanics(features, angle, baseline)
     probability, spread = model.predict(features, sequence, angle)
+    similarity = round(baselines.similarity(comparison))
+    probability = calibrate(probability, similarity, model.info)
     by_feature, by_channel = model.attribute(features, sequence, angle)
     return {
         "make_probability": round(100 * probability),
         "uncertainty": round(100 * spread),
-        "similarity": round(baselines.similarity(comparison)),
+        "similarity": similarity,
         "metrics": comparison,
         "mechanics": mechanics,
         "fix": top_fix({**comparison, **mechanics}, by_feature, by_channel, baseline),

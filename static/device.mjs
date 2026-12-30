@@ -1,6 +1,6 @@
 // The logic of analysing a video file on the device: which frames to look at, which of them are shots,
 // and the result the page shows. No DOM here; tests/device.test.mjs runs it in Node.
-import { RepDetector } from "./live/detector.mjs";
+import { RepDetector, signals, smooth } from "./live/detector.mjs";
 import { feedReps, person, ShooterLock, toFrame } from "./live/tracker.mjs";
 
 export const FPS = 15;            // as app/pose.py
@@ -9,6 +9,7 @@ const MAX_FRAMES = 300;           // as app/live.py
 const TAP_WAIT_S = 1;
 const FOLLOW_S = 1;               // as app/overlay.py: a shot's colours stay this long after release
 const BRIDGE_S = 0.2;             // longest gap the skeleton is drawn across
+const RELEASE_BEFORE_S = 0.04, RELEASE_AFTER_S = 0.2, SET_BEFORE_S = 0.08, DIP_HOLD_S = 0.1; // as app/overlay.py
 
 // The same forms as ingest.parse_time: seconds, M:SS or H:MM:SS. Empty is null.
 export function parseTime(value) {
@@ -50,8 +51,55 @@ export function findShots(samples, { hand, aspect, start = 0, slowmo = 1, lock =
     });
     keep(detectors.get(lockOn.trackId)?.flush());
   }
-  const path = samples.map((s, i) => ({ t: s.t, points: chosen[i]?.landmarks ?? null }));
+  const frames = smooth(samples.map((s, i) => toFrame(chosen[i], real(s.t))));
+  const readout = readouts(frames, events.filter((e) => e.status === "rep"), hand);
+  const path = samples.map((s, i) => ({ t: s.t, points: chosen[i]?.landmarks ?? null, ...readout[i] }));
   return { events, path, found: chosen.some(Boolean) };
+}
+
+// numpy.percentile: linear between the two nearest ranks.
+function percentile(values, share) {
+  const sorted = [...values].sort((a, b) => a - b), at = (sorted.length - 1) * share, low = Math.floor(at);
+  return sorted[low] + (sorted[Math.min(low + 1, sorted.length - 1)] - sorted[low]) * (at - low);
+}
+
+// What the replay shows beside the skeleton at each frame, as app/overlay.py draws it: the elbow and knee
+// angles, the phase, how many shots have left the hand, and which shot the frame belongs to.
+// reps: {tDip, tRelease, tSet} in the frames' time.
+export function readouts(frames, reps, hand) {
+  if (!frames.length) return [];
+  const { t, elbow, knee, overShoulder } = signals(frames, hand);
+  const n = t.length, phase = Array(n).fill(""), owner = Array(n).fill(null);
+  const indexOf = (time) => t.reduce((best, x, i) => (Math.abs(x - time) < Math.abs(t[best] - time) ? i : best), 0);
+  let previous = -Infinity;
+  reps.forEach((rep, k) => {
+    const dip = indexOf(rep.tDip);
+    const straight = percentile(knee.filter((_, i) => t[i] >= rep.tDip - 1 && t[i] <= rep.tRelease), 0.95);
+    const bent = Math.min(knee[dip] + 0.4 * (straight - knee[dip]), straight - 10);
+    // A one-motion shooter reaches the set position at the dip itself: let the dip show first.
+    const setStart = Math.max(rep.tSet - SET_BEFORE_S, rep.tDip + DIP_HOLD_S);
+    // DIP is the unbroken stretch of bent knees that contains the dip frame.
+    let first = dip, last = dip;
+    while (first > 0 && t[first - 1] > previous && knee[first - 1] <= bent) first--;
+    while (last + 1 < n && knee[last + 1] <= bent) last++;
+    for (let i = 0; i < n; i++) {
+      if (t[i] <= previous || t[i] < rep.tDip - 1 || t[i] > rep.tRelease + FOLLOW_S) continue;
+      const after = t[i] - rep.tRelease;
+      if (after > RELEASE_AFTER_S) {
+        if (overShoulder[i] > 0) phase[i] = "FOLLOW-THROUGH";
+      } else if (after >= -RELEASE_BEFORE_S) phase[i] = "RELEASE";
+      else if (t[i] >= setStart) phase[i] = "SET";
+      else if (first <= i && i <= last) phase[i] = "DIP";
+    }
+    previous = rep.tRelease + RELEASE_AFTER_S;
+    let start = dip;
+    while (start > 0 && phase[start - 1] === "DIP") start--;
+    for (let i = start; i < n && t[i] <= rep.tRelease + FOLLOW_S; i++) owner[i] = k;
+  });
+  return frames.map((_, i) => ({
+    elbow: elbow[i], knee: knee[i], phase: phase[i], rep: owner[i],
+    count: reps.filter((r) => r.tRelease <= t[i] + 1e-6).length,
+  }));
 }
 
 // The tapped person in every sample: found at the tap, then followed by where they were, both ways in time.
@@ -146,7 +194,13 @@ export function poseAt(path, t) {
   });
 }
 
-// The shot being made at video time t (from its dip through the follow-through), else null.
-export function repAt(reps, t, slowmo = 1) {
-  return reps.findLast((rep) => t >= rep.dip_time && t <= rep.video_time + FOLLOW_S * slowmo) ?? null;
+// The sample on screen at video time t: the latest one not after it.
+export function sampleAt(path, t) {
+  let low = 0, high = path.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (path[middle].t <= t + 0.002) low = middle + 1;
+    else high = middle;
+  }
+  return path[Math.max(low - 1, 0)] ?? null;
 }

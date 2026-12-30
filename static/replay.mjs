@@ -1,10 +1,33 @@
 // The skeleton drawn over the local video, on a canvas laid exactly on top of it.
-import { poseAt, repAt } from "./device.mjs";
-import { drawBones } from "./live/skeleton.mjs";
+import { poseAt, sampleAt } from "./device.mjs";
+import { ARM_JOINTS, COLOURS, drawAngle, drawBones, drawHud, LEG } from "./live/skeleton.mjs";
 import { pictureRect } from "./tap.mjs";
 
+// The skeleton, angle arcs and readout pill for video time t, on a picture that covers `rect`.
+export function paintFrame(ctx, { path, reps, hand }, t, rect) {
+  const sample = sampleAt(path, t);
+  if (!sample) return;
+  const points = poseAt(path, t);
+  const joints = reps[sample.rep]?.joints; // a scored shot colours its own frames
+  const elbowColour = joints ? COLOURS[joints.elbow] : "#FF4D00", kneeColour = joints ? COLOURS[joints.knee] : "#DADEDE";
+  let elbow = null, knee = null;
+  if (points) {
+    drawBones(ctx, points, rect, Math.max(rect.width / 130, 3), hand, joints);
+    const shown = (ids) => ids.every((j) => (points[j].visibility ?? 1) > 0.5);
+    if (shown(ARM_JOINTS[hand])) {
+      elbow = sample.elbow;
+      drawAngle(ctx, points, rect, ARM_JOINTS[hand], elbow, elbowColour);
+    }
+    if (shown(LEG[hand])) {
+      knee = sample.knee;
+      drawAngle(ctx, points, rect, LEG[hand], knee, kneeColour);
+    }
+  }
+  drawHud(ctx, rect, { count: sample.count, phase: sample.phase, elbow, knee }, joints ? [elbowColour, kneeColour] : undefined);
+}
+
 export function createReplay(video, canvas) {
-  let clip = null; // {path, reps, hand, slowmo, end}
+  let clip = null; // {path, reps, hand, start, end}; path from device.findShots
   let frame = null;
 
   function paint(t = video.currentTime) {
@@ -17,8 +40,7 @@ export function createReplay(video, canvas) {
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
     ctx.clearRect(0, 0, width, height);
     const rect = pictureRect(width, height, video.videoWidth, video.videoHeight);
-    const points = rect && poseAt(clip.path, t);
-    if (points) drawBones(ctx, points, rect, Math.max(rect.width / 130, 3), clip.hand, repAt(clip.reps, t, clip.slowmo)?.joints);
+    if (rect) paintFrame(ctx, clip, t, rect);
   }
 
   // While playing, follow the frames actually on screen.

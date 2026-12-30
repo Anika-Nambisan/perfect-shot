@@ -1,6 +1,7 @@
 // Runs the browser side of on-device analysis: decodes the chosen file frame by frame, finds the poses,
 // and sends only each shot's landmarks to the server to be scored. The video itself never leaves the device.
 import { buildResult, findShots, parseTime, sampleTimes, shotPayload } from "./device.mjs";
+import { heldBall } from "./live/ball.mjs";
 import { createLandmarkers } from "./live/pose.mjs";
 
 const MAX_SIDE = 960;                       // as app/pose.py
@@ -100,7 +101,15 @@ async function track(file, { start, end, lock, signal, onProgress }) {
           pose = everyone;
         } else if (lock && !pose.landmarks.length) pose = everyone;
       }
-      samples.push({ t, poses: pose.landmarks.map((landmarks, i) => ({ landmarks, worldLandmarks: pose.worldLandmarks[i] })) });
+      // Who has the ball only matters when there is a choice, and a tap has already made it.
+      const choice = !lock && pose.landmarks.length > 1;
+      samples.push({
+        t,
+        poses: pose.landmarks.map((landmarks, i) => ({
+          landmarks, worldLandmarks: pose.worldLandmarks[i],
+          ball: choice ? heldBall(canvas, landmarks, canvas.width, canvas.height) : null,
+        })),
+      });
       onProgress(samples.length / times.length);
     }
     return { samples, aspect: canvas.width / canvas.height, duration: video.duration };

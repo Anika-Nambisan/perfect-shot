@@ -13,6 +13,8 @@ RAISE_LIFT = 0.2       # the wrist this far above the nose (in torso lengths) is
 LINK_REACH = 1.0       # torso lengths a hip may move between samples...
 LINK_SPEED = 3.0       # ...plus this many per second in between
 LINK_GAP_S = 1.5       # a track unseen for longer than this is finished
+BALL_BEFORE_S = 1.2    # a ball seen this long before an arm goes up belongs to that shot's dip
+BALL_MOVED = 0.3       # torso lengths a held ball travels on the way up; an orange sign stays put
 CROWD_SHARE = 0.05     # share of samples with two or more people that makes a crowd
 HOLD_S = 0.75          # how far past its first and last sighting a track is trusted
 BRIDGE_S = 2.0         # longest gap inside a track that is filled in
@@ -25,6 +27,7 @@ class Person:
     box: tuple          # (x0, y0, x1, y1)
     lift: float | None  # shooting wrist above the nose, torso lengths; None if hidden
     score: float = 1.0  # mean landmark visibility
+    ball: tuple | None = None  # (x, y) of a ball in their hands, see ball.held_ball
 
 
 def person(points, visibility, hand: str, aspect: float) -> Person:
@@ -78,19 +81,49 @@ def link(samples: list, aspect: float) -> list[list]:
     return tracks
 
 
-def raises(track: list) -> list[float]:
-    """Peak lift of each separate time the wrist went above the head on its way up."""
-    peaks, previous, rising = [], None, False
+def _rises(track: list) -> list[list]:
+    """[start time, end time, peak lift] of each separate time the wrist went above the head on its way up."""
+    rises, previous, rising = [], None, False
     for t, p in track:
         if p.lift is None or p.lift <= RAISE_LIFT:
             rising = False
         elif rising:
-            peaks[-1] = max(peaks[-1], p.lift)
+            rises[-1][1:] = t, max(rises[-1][2], p.lift)
         elif previous and t - previous[0] <= 1.0 and p.lift > previous[1]:  # moving up, not just held up
-            peaks.append(p.lift)
+            rises.append([t, t, p.lift])
             rising = True
         previous = None if p.lift is None else (t, p.lift)
-    return peaks
+    return rises
+
+
+def raises(track: list) -> list[float]:
+    """Peak lift of each separate time the wrist went above the head on its way up."""
+    return [peak for _, _, peak in _rises(track)]
+
+
+def ball_raises(track: list, aspect: float) -> int:
+    """How many raises took a ball up: held below the head just before, and moving with them.
+
+    Someone reaching for a rebound has no ball until their arms are already up.
+    """
+    count = 0
+    for start, end, _ in _rises(track):
+        seen = [p for t, p in track if start - BALL_BEFORE_S <= t <= end and p.ball]
+        low = [p for p in seen if p.lift is None or p.lift <= RAISE_LIFT]
+        count += any(distance(a.ball, b.ball, aspect) > BALL_MOVED * a.torso for a in low for b in seen)
+    return count
+
+
+def ball_holder(tracks: list, aspect: float) -> list | None:
+    """The track that plainly takes the ball up, or None when nobody or more than one person does."""
+    scores = [ball_raises(track, aspect) for track in tracks]
+    if not any(scores):
+        return None
+    best = max(range(len(tracks)), key=scores.__getitem__)
+    first, last = tracks[best][0][0], tracks[best][-1][0]
+    rival = any(2 * score > scores[best] for k, (track, score) in enumerate(zip(tracks, scores))
+                if k != best and track[0][0] <= last and track[-1][0] >= first)  # in view at the same time
+    return None if rival else tracks[best]
 
 
 def shooting_score(track: list) -> float:
@@ -138,11 +171,12 @@ def is_crowd(samples: list) -> bool:
 
 
 def choose(samples: list, aspect: float) -> list:
-    """The shooter's track [(t, Person)]: the one that raises the ball, else the biggest."""
+    """The shooter's track [(t, Person)]: the one with the ball, else the one that raises an arm, else the biggest."""
     tracks = link(samples, aspect)
     if not tracks:
         return []
-    primary = max(tracks, key=lambda tr: (shooting_score(tr), sum(p.torso for _, p in tr)))
+    shooter = lambda tr: (shooting_score(tr), sum(p.torso for _, p in tr))
+    primary = ball_holder(tracks, aspect) or max(tracks, key=shooter)
     return stitch(primary, tracks, aspect)
 
 
@@ -202,6 +236,10 @@ def windows(where: list, times, aspect: float) -> list:
     return out
 
 
-def confident(track: list, samples: list) -> bool:
-    """Seen raising the ball, and in enough of the clip to be trusted over plain tracking."""
-    return shooting_score(track) > 0 and len(track) >= 0.6 * len(samples)
+def confident(track: list, samples: list, aspect: float) -> bool:
+    """Seen raising an arm, and in enough of the clip to be trusted over plain tracking.
+
+    Someone seen taking the ball up is trusted on less.
+    """
+    share = 0.35 if ball_raises(track, aspect) else 0.6
+    return shooting_score(track) > 0 and len(track) >= share * len(samples)

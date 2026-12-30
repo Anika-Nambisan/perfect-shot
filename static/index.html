@@ -28,9 +28,9 @@
     <div class="flex flex-col gap-1.5">
       <h3 class="label">Camera angle</h3>
       <div class="seg seg-cols" data-setting="angle">
-        <button data-value="90">90° Side<small>Makes + form</small></button>
-        <button data-value="45">45° Bottle<small>Form only</small></button>
-        <button data-value="front">Front Base<small>Form only</small></button>
+        <button data-value="90">90° Side (Preferred)<small>Makes + form</small></button>
+        <button data-value="45">45° Water Bottle<small>Form only</small></button>
+        <button data-value="front">Under the Basket<small>Form only</small></button>
       </div>
     </div>
     <p id="anglehint" class="text-[13px] text-slate"></p>
@@ -47,8 +47,6 @@
   <section id="summary" class="card reveal hidden flex-col gap-3"></section>
 
   <form id="form" class="card reveal flex flex-col gap-4">
-    <h2 class="hero text-2xl">Review a video</h2>
-    <p id="hint" class="text-sm text-slate"></p>
     <label class="label" for="file">Video from your phone</label>
     <input id="file" name="file" type="file" accept="video/*" class="field file:mr-3 file:rounded-full file:border file:border-solid file:border-court file:bg-raised file:px-4 file:py-1 file:font-semibold file:text-court">
     <div id="lockpanel" class="hidden flex-col gap-2">
@@ -63,6 +61,14 @@
     <div id="youtube" class="flex flex-col gap-2">
       <label class="label" for="url">Or a YouTube link</label>
       <input id="url" name="youtube_url" type="url" inputmode="url" placeholder="https://youtu.be/…" class="field">
+    </div>
+    <div class="flex flex-col gap-1.5">
+      <h3 class="label">Shooting hand</h3>
+      <div class="seg seg-wide" data-setting="hand"><button type="button" data-value="left">Left</button><button type="button" data-value="right">Right</button></div>
+    </div>
+    <div class="flex flex-col gap-1.5">
+      <h3 class="label">Camera angle</h3>
+      <div class="seg seg-cols" data-setting="angle"><button type="button" data-value="90">90° Side (Preferred)</button><button type="button" data-value="45">45° Water Bottle</button><button type="button" data-value="front">Under the Basket</button></div>
     </div>
     <div class="grid grid-cols-3 gap-2">
       <label class="label">Start<input name="start" placeholder="0:00" class="field mt-1"></label>
@@ -79,10 +85,19 @@
 
   <section id="results" class="reveal hidden flex-col gap-4">
     <p id="message" class="card hidden font-semibold text-warn"></p>
-    <div id="scoreboard" class="card grid grid-cols-2 gap-3 text-center">
-      <div><div id="make" class="stat"></div><div class="label">Make %</div><div id="spread" class="text-xs text-slate"></div></div>
-      <div><div id="similarity" class="stat"></div><div class="label">Baseline similarity</div></div>
+    <div id="scoreboard" class="card flex flex-col gap-4 text-center">
+      <div>
+        <h2 class="label">Form Score</h2>
+        <div class="hero mt-1 text-7xl"><span id="similarity"></span><span class="text-2xl text-slate"> / 100</span></div>
+        <p id="scorenote" class="text-[13px] text-slate empty:hidden"></p>
+      </div>
+      <div class="flex flex-col gap-1 border-t border-line pt-3">
+        <div class="flex items-baseline justify-between gap-3"><h3 class="label">AI Make Estimate</h3><span id="make" class="hero text-2xl"></span></div>
+        <p id="samples" class="text-left text-[13px] text-slate"></p>
+        <p id="spread" class="text-left text-[13px] text-slate"></p>
+      </div>
     </div>
+    <button id="jump" type="button" class="secondary hidden self-center text-sm">Log outcome to train model ↓</button>
     <div id="videowait" class="card hidden items-center justify-center gap-3 py-12 text-center" role="status">
       <span id="videospin" class="spinner"></span><span id="videowaittext" class="font-semibold"></span>
     </div>
@@ -92,11 +107,14 @@
     </div>
     <button id="play" class="secondary"></button>
     <div id="fix" class="card flex flex-col gap-2"><h2 class="label" id="fixlabel"></h2><p id="fixtext" class="hero text-2xl"></p></div>
-    <div id="outcomes" class="card hidden flex-col gap-3"></div>
-    <div id="metrics" class="card flex flex-col gap-3"></div>
     <div id="replist" class="card hidden flex-col gap-2"></div>
     <ul id="rejected" class="px-2 text-sm text-slate"></ul>
     <p id="disclaimer" class="px-2 text-xs text-slate"></p>
+    <div id="outcomes" class="card hidden scroll-mt-4 flex-col gap-3" tabindex="-1">
+      <h2 class="label">Shot outcome (helps the model learn)</h2>
+      <div id="outcomerows" class="flex flex-col gap-3"></div>
+      <p id="learned" class="text-[13px] text-slate tabular-nums empty:hidden" role="status"></p>
+    </div>
   </section>
 </main>
 

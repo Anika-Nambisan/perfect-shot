@@ -30,7 +30,7 @@ def scene(seconds=4.0, fps=3.0):
 def test_chooses_the_shooter_over_bystanders():
     track = tracking.choose(scene(), ASPECT)
     assert len(track) == 12 and all(p.hip[0] < 0.4 for _, p in track)
-    assert tracking.confident(track, scene()) and tracking.is_crowd(scene())
+    assert tracking.confident(track, scene(), ASPECT) and tracking.is_crowd(scene())
 
 
 def test_held_up_arm_is_not_a_shot():

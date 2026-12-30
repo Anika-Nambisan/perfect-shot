@@ -28,8 +28,34 @@ MIN_REAL_EVAL = 50      # fewer real shots than this cannot support a score
 MIN_GROUP_EVAL = 20     # and fewer than this cannot support a per-league score
 MAX_LEAGUE_BOOST = 3.0  # so a handful of shots from one league cannot dominate
 BRIER_TOLERANCE = 0.005 # training noise allowed before a new model counts as worse
+# The make estimate while real shots are scarce (see calibrate). A prior, not a measured make rate.
+PRIOR_SHOTS = 50        # real makes and misses before the network is used on its own
+NETWORK_START = 0.25    # its share with none learned: enough to separate shots with the same form score
+PRIOR_BAND = 0.15       # until then the estimate stays this close to the form-score prior
+COUNTERFACTUAL_WEIGHT = 1.0  # an assumed miss counts like a simulated shot, a third of a real one
 RATIO_KEYS = ("elbow_release", "knee_dip", "release_height", "dip_to_release")  # independent of body size
 _DEFAULT = object()     # "use MODEL_PATH / CACHE_DIR as they are now"; None already means "do not write"
+
+
+def form_prior(similarity: float) -> float:
+    """Form Score (0-100) on the simulator's make range: 0 -> 8%, 82 -> 55%, 100 -> 65%."""
+    return synthetic.WORST_P + (synthetic.BEST_P - synthetic.WORST_P) * float(np.clip(similarity, 0, 100)) / 100
+
+
+def calibrate(probability: float, similarity: float, info: dict) -> float:
+    """The make estimate to show, given what the installed model has learned from (its `info`).
+
+    With n real makes and misses below PRIOR_SHOTS, w = NETWORK_START + (1 - NETWORK_START) * n / PRIOR_SHOTS
+    and the estimate is w * network + (1 - w) * form_prior(similarity), held within PRIOR_BAND of the prior.
+    From PRIOR_SHOTS on it is the network's own output. Only real labelled shots are counted in `info`.
+    """
+    n = info.get("real_makes", 0) + info.get("real_misses", 0)
+    if n >= PRIOR_SHOTS:
+        return probability
+    prior = form_prior(similarity)
+    weight = NETWORK_START + (1 - NETWORK_START) * n / PRIOR_SHOTS
+    blended = weight * probability + (1 - weight) * prior
+    return float(np.clip(blended, prior - PRIOR_BAND, prior + PRIOR_BAND))
 
 
 class ShotNet(nn.Module):
@@ -161,8 +187,13 @@ def _join(a: dict, b: dict) -> dict:
     return {key: np.concatenate([a[key], b[key]]) for key in ("features", "sequences", "angles", "made")}
 
 
-def fine_tune(members, stats, real: dict, replay: dict, epochs: int = 20, seed: int = 0):
-    """Nudge copies of the members towards real outcomes, mixed with synthetic reps so they keep the basics."""
+def fine_tune(members, stats, real: dict, replay: dict, epochs: int = 20, seed: int = 0,
+              counterfactuals: bool = True):
+    """Nudge copies of the members towards real outcomes, mixed with synthetic reps so they keep the basics.
+
+    Counterfactual misses are derived here, from the shots passed in and nothing else, so a shot held out
+    of `real` takes its counterfactual with it.
+    """
     rng = np.random.default_rng(seed)
     count = min(len(replay["made"]), max(4 * len(real["made"]), 512))
     real_inputs = {k: real[k] for k in replay if k in real}  # drop the tags the simulator has no use for
@@ -171,14 +202,19 @@ def fine_tune(members, stats, real: dict, replay: dict, epochs: int = 20, seed: 
     if "leagues" in real:
         balance = baselines.league_weights(list(real["leagues"]))
         visibility = visibility * np.clip(balance, 1 / MAX_LEAGUE_BOOST, MAX_LEAGUE_BOOST)
-    weights = torch.from_numpy(np.concatenate([REAL_WEIGHT * visibility, np.ones(count)]).astype(np.float32))
+    weights = np.concatenate([REAL_WEIGHT * visibility, np.ones(count)])
+    paired = realdata.counterfactual_misses(real) if counterfactuals else None
+    if paired is not None:
+        data = _join(data, paired)
+        weights = np.concatenate([weights, COUNTERFACTUAL_WEIGHT * visibility[paired["pair"]]])
+    weights = torch.from_numpy(weights.astype(np.float32))
     tab, seq = _tensors(data, stats)
     y = torch.from_numpy(data["made"])
     return [_fit(copy.deepcopy(m), tab, seq, y, weights, epochs, 3e-4, seed=seed + i)
             for i, m in enumerate(members)]
 
 
-def _evaluate_real(members, stats, temperature, real: dict | None, replay: dict):
+def _evaluate_real(members, stats, temperature, real: dict | None, replay: dict, counterfactuals: bool = True):
     """Cross-validation that never tests on a clip it trained on.
 
     Returns (report, held-out predictions or None).
@@ -192,7 +228,8 @@ def _evaluate_real(members, stats, temperature, real: dict | None, replay: dict)
     fold_of = real["source"] % folds
     predicted = np.zeros(n)
     for fold in range(folds):
-        tuned = fine_tune(members, stats, _take(real, fold_of != fold), replay, seed=fold)
+        tuned = fine_tune(members, stats, _take(real, fold_of != fold), replay, seed=fold,
+                          counterfactuals=counterfactuals)
         model = Ensemble(tuned, stats, temperature, {}, {})
         predicted[fold_of == fold] = model.predict_batch(_take(real, fold_of == fold))[0]
     report = {"status": f"{folds}-fold, grouped by clip", "clips": sources, **evaluate.report(real["made"], predicted)}
@@ -239,7 +276,8 @@ def _temperature(logits: torch.Tensor, y: torch.Tensor) -> float:
 
 def train(baseline=None, real: dict | None = None, use_real: bool = True, samples: int = 16000, epochs: int = 25,
           seed: int = 7, path: Path | None = _DEFAULT, compare: bool = True,
-          cache_dir: Path | None = _DEFAULT, installed: "Ensemble | None" = None) -> Ensemble:
+          cache_dir: Path | None = _DEFAULT, installed: "Ensemble | None" = None,
+          counterfactuals: bool = True) -> Ensemble:
     """Pre-train on simulated shots, evaluate, then fine-tune on any real ones."""
     path = MODEL_PATH if path is _DEFAULT else path
     cache_dir = CACHE_DIR if cache_dir is _DEFAULT else cache_dir
@@ -292,14 +330,18 @@ def train(baseline=None, real: dict | None = None, use_real: bool = True, sample
         results["simulator_ceiling"] = evaluate.report(test_set["made"], test_set["probability"])
         results["always_miss_accuracy"] = round(float(1 - test_set["made"].mean()), 4)
 
-    report["real"], predicted = _evaluate_real(members, stats, temperature, real, train_set)
+    report["real"], predicted = _evaluate_real(members, stats, temperature, real, train_set, counterfactuals)
     report["groups"] = group_report(shots, predicted, baseline)
+    paired = None
     if real is not None:
-        ensemble = Ensemble(fine_tune(members, stats, real, train_set), stats, temperature, references, {})
+        tuned = fine_tune(members, stats, real, train_set, counterfactuals=counterfactuals)
+        ensemble = Ensemble(tuned, stats, temperature, references, {})
+        paired = realdata.counterfactual_misses(real) if counterfactuals else None
     makes = 0 if real is None else int(real["made"].sum())
     ensemble.info = {"synthetic_reps": cut_train, "real_makes": makes,
                      "real_misses": 0 if real is None else len(real["made"]) - makes}
-    report["training"] = {**ensemble.info, "members": MEMBERS, "temperature": round(temperature, 3),
+    report["training"] = {**ensemble.info, "counterfactual_misses": 0 if paired is None else len(paired["made"]),
+                          "members": MEMBERS, "temperature": round(temperature, 3),
                           "parameters_per_member": sum(p.numel() for p in members[0].parameters())}
 
     ensemble.report = report

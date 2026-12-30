@@ -22,8 +22,11 @@ const angle = (a, b, c) => Math.acos(Math.min(1, Math.max(-1, dot(unit(sub(a, b)
 
 // Visibility-weighted Gaussian smoothing in time; bridges short gaps.
 export function smooth(frames) {
+  let from = 0, to = 0; // the frames within MAX_GAP_S, moved along so that a whole video stays quick
   return frames.map((frame, i) => {
-    const near = frames.filter((f) => Math.abs(f.t - frame.t) <= MAX_GAP_S);
+    while (frame.t - frames[from].t > MAX_GAP_S) from++;
+    while (to < frames.length && frames[to].t - frame.t <= MAX_GAP_S) to++;
+    const near = frames.slice(from, to);
     const before = near.some((f) => f.valid && f.t <= frame.t), after = near.some((f) => f.valid && f.t >= frame.t);
     if (!frame.valid && !(before && after)) return frames[i];
     let weights = near.map((f) => (f.valid ? Math.exp(-0.5 * ((f.t - frame.t) / SIGMA_S) ** 2) : 0));
@@ -68,7 +71,7 @@ function gradient(values, t) {
   });
 }
 
-function signals(frames, hand) {
+export function signals(frames, hand) {
   const t = frames.map((f) => f.t), valid = frames.map((f) => f.valid), side = SIDE[hand];
   const overHead = [], overShoulder = [], elbow = [], knee = [];
   for (const { world: w, vis } of frames) {

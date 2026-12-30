@@ -135,3 +135,83 @@ def test_recurring_flaw():
     out = coach.recurring_flaw([fix("knee_dip"), fix("sway"), fix("knee_dip"), fix(None)])
     assert out["metric"] == "knee_dip" and out["count"] == 2 and out["total"] == 4
     assert coach.recurring_flaw([fix(None)]) is None
+
+
+def learned(n):
+    return {"real_makes": n, "real_misses": 0}
+
+
+def test_high_form_never_shows_a_contradictory_make_estimate():
+    assert model.form_prior(82) == pytest.approx(0.5474)
+    for n in range(model.PRIOR_SHOTS):
+        assert model.calibrate(0.13, 82, learned(n)) >= model.form_prior(82) - model.PRIOR_BAND - 1e-9
+        assert model.calibrate(0.95, 30, learned(n)) <= model.form_prior(30) + model.PRIOR_BAND + 1e-9
+    assert model.calibrate(0.45, 82, learned(0)) == pytest.approx(0.25 * 0.45 + 0.75 * 0.5474)
+    assert model.calibrate(0.45, 82, learned(25)) == pytest.approx(0.625 * 0.45 + 0.375 * 0.5474)
+    assert model.calibrate(0.13, 82, learned(50)) == 0.13
+    assert model.calibrate(0.13, 82, {"synthetic_reps": 11200}) == model.calibrate(0.13, 82, learned(0))
+
+
+def test_assessment_blends_the_network_with_the_form_score(ensemble, monkeypatch):
+    monkeypatch.setattr(ensemble, "predict", lambda *a: (0.13, 0.02))
+    for n, blended in ((0, True), (60, False)):
+        monkeypatch.setattr(ensemble, "info", learned(n))
+        out = coach.assess(*shot(), "45", ensemble, baseline.load())
+        expected = model.calibrate(0.13, out["similarity"], learned(n))
+        assert out["make_probability"] == round(100 * expected) and out["uncertainty"] == 2
+        assert (out["make_probability"] > 13) is blended
+
+
+def pro_shots(tmp_path):
+    one = shot()
+    realdata.save("w", ["make", "make", "miss"], "45", [one] * 3, tmp_path, league="WNBA")
+    realdata.save("n", ["make", "benchmark"], "front", [one] * 2, tmp_path, league="NBA")
+    realdata.save("u", ["make"], "45", [one], tmp_path)
+    realdata.save("x", ["make"], "45", [shot(knee_dip=170)], tmp_path, league="NBA")
+    return realdata.load(tmp_path)
+
+
+def test_counterfactuals_pair_each_pro_make_with_a_worse_copy(tmp_path):
+    real = pro_shots(tmp_path)
+    before = {k: v.copy() for k, v in real.items()}
+    files = sorted(tmp_path.iterdir())
+    paired = realdata.counterfactual_misses(real)
+    sources = np.flatnonzero((real["made"] == 1) & (real["leagues"] != "user"))
+    assert list(paired["pair"]) == list(sources) and not paired["made"].any()
+    assert list(paired["source"]) == list(real["source"][sources])
+    assert set(paired["flaws"]) == set(realdata.FLAWS)
+    at = FEATURE_KEYS.index
+    for row, flaw, features, sequence in zip(paired["pair"], paired["flaws"], paired["features"], paired["sequences"]):
+        was = real["features"][row]
+        if flaw == "dropped_elbow":
+            assert features[at("elbow_release")] <= was[at("elbow_release")] - 20
+            assert sequence[0, -1] < real["sequences"][row, 0, -1] - 19
+        elif flaw == "shallow_dip":
+            assert features[at("knee_dip")] >= was[at("knee_dip")] + 10
+            assert sequence[1].min() > real["sequences"][row, 1].min()
+        else:
+            assert features[at("dip_to_release")] < 0.7 * was[at("dip_to_release")]
+    assert all(np.array_equal(real[k], before[k]) for k in real) and sorted(tmp_path.iterdir()) == files
+    realdata.save("s", ["make"], "45", [shot()], tmp_path / "amateur")
+    assert realdata.counterfactual_misses(realdata.load(tmp_path / "amateur")) is None
+    assert realdata.counterfactual_misses(None) is None
+
+
+def test_counterfactuals_stay_with_their_source_and_out_of_the_scores(tmp_path, monkeypatch):
+    folder = tmp_path / "real"
+    for i in range(5):
+        realdata.save(f"clip{i}", ["make"] * 9 + ["miss"] * 2, "45", [shot()] * 11, folder, league="WNBA")
+    derived, derive = [], realdata.counterfactual_misses
+
+    def spy(shots, *args):
+        derived.append(set(shots["source"]))
+        return derive(shots, *args)
+
+    monkeypatch.setattr(realdata, "counterfactual_misses", spy)
+    trained = model.train(real=realdata.load(folder), samples=800, epochs=2, path=None, compare=False,
+                          cache_dir=tmp_path / "sim")
+    assert derived[:5] == [set(range(5)) - {fold} for fold in range(5)]  # never from a held-out clip
+    assert trained.report["real"]["shots"] == trained.report["real_without_fine_tuning"]["shots"] == 55
+    assert trained.info == {"synthetic_reps": 560, "real_makes": 45, "real_misses": 10}
+    assert trained.report["training"]["counterfactual_misses"] == 45
+    assert len(realdata.load(folder)["made"]) == 55
