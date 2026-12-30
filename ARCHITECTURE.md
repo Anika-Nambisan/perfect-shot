@@ -1,7 +1,13 @@
 # How The Perfect Shot works
 
 ```
-video or YouTube link
+video file (on the device)
+  -> 3D pose in the browser   static/device-run.mjs    (MediaPipe for web, 15 FPS)
+  -> shooter and shots        static/device.mjs        (the live detector and shooter lock)
+  -> POST /api/score-rep      app/live.py -> same measurements, model and coach as below
+  -> skeleton over the video  static/replay.mjs
+
+YouTube link, or a video the browser cannot read (uploaded)
   -> 3D pose per frame        app/pose.py      (MediaPipe)
   -> dip, set point, release  app/events.py
   -> measurements + sequence  app/metrics.py, app/sequence.py
@@ -24,7 +30,7 @@ live camera (Rep-Counter)
 | OpenCV | Reads video (respecting phone rotation) and draws the skeleton |
 | NumPy | Geometry and smoothing |
 | PyTorch | The make-probability network |
-| yt-dlp + imageio-ffmpeg | YouTube download (video only) and H.264 output |
+| yt-dlp + imageio-ffmpeg | YouTube download (video only, at most 480p, just the requested window) and H.264 output |
 | FastAPI + Uvicorn | Web server and job queue (one video at a time) |
 | Tailwind CSS, plain JavaScript | Mobile UI; Web Speech API for the voice coach |
 
@@ -42,10 +48,16 @@ there is a crowd and it is confident, because it often cannot see small, far-off
 Tracking three people costs about three times as much as one, so the live screen tracks one, checks for others once a
 second, and tracks three only while there are others in view.
 
+A video file picked in the browser is not uploaded. The page seeks through it, tracks it with the same `full` pose
+model, and sends only the landmarks around each shot; the replay is the local file with the skeleton on a canvas.
+It follows the shooter by the live screen's rules, so scores can differ a little from the server's: the two decode
+and track the picture separately, and a shot near a threshold may count on one and not the other. If the browser
+cannot open or track the video, the page says so and uploads it instead.
+
 Uploaded results are shown as soon as they are scored; the replay video is drawn afterwards.
 
 ## Labels and retraining
-Each uploaded shot can be marked make or miss (and on the 90° live view it is judged automatically). The shot is saved
+Each shot of a video, uploaded or analysed on the device, can be marked make or miss (and on the 90° live view it is judged automatically). The shot is saved
 to `data/real_shots/` and the model retrains in the background, one run at a time, behind the Brier-score gate below.
 `PERFECT_SHOT_TRAINING=0` turns this off.
 

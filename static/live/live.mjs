@@ -2,16 +2,14 @@
 import { element, request, say, settings } from "../settings.mjs";
 import { toNormalised } from "../tap.mjs";
 import { RepDetector } from "./detector.mjs";
+import { createLandmarkers } from "./pose.mjs";
 import { findBall, MakeJudge, WINDOW_S } from "./rim.mjs";
+import { drawBones } from "./skeleton.mjs";
 import { feedReps, ShooterLock } from "./tracker.mjs";
 
-const VISION = "/vendor/tasks-vision";
-const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28]];
 const FLASH_MS = 2600, LEAVE_MS = 300;
 // Tracking three people costs about 3x as much as one, so only do it while others are in view.
 const PEOPLE_CHECK_MS = 1000, CROWD_HOLD_MS = 3000;
-const COLOURS = { good: "#30D158", drift: "#FFD60A", miss: "#FF453A" };
-const ARM = { right: [[12, 14], [14, 16]], left: [[11, 13], [13, 15]] };
 const JOINT_COLOUR_MS = 4000; // how long the skeleton shows how the last shot went
 const $ = (id) => document.getElementById(id);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -20,17 +18,7 @@ let landmarkers = null; // {solo, crowd}
 let session = null; // everything about the session in progress
 
 async function loadPose() {
-  if (landmarkers) return;
-  const vision = await import(`${VISION}/vision_bundle.mjs`);
-  const files = await vision.FilesetResolver.forVisionTasks(`${VISION}/wasm`);
-  const create = async (numPoses) => {
-    const options = (delegate) => ({
-      baseOptions: { modelAssetPath: "/models/pose.task", delegate }, runningMode: "VIDEO", numPoses,
-    });
-    try { return await vision.PoseLandmarker.createFromOptions(files, options("GPU")); }
-    catch { return vision.PoseLandmarker.createFromOptions(files, options("CPU")); }
-  };
-  landmarkers = { solo: await create(1), crowd: await create(3) };
+  landmarkers ??= await createLandmarkers();
 }
 
 async function openCamera(video, current) {
@@ -125,18 +113,6 @@ const colourFor = (score) => (score >= 85 ? "green" : score >= 65 ? "amber" : "r
 const STATUS = { green: "Great form", amber: "Adjust", red: "Fix this" };
 
 // ---- drawing: mirrored, like a selfie ----------------------------------------------------------
-// Infrared-orange shooting arm, neutral elsewhere; for a few seconds after a shot, coloured by how each part did.
-function boneColour(a, b) {
-  const shooting = ARM[session.hand].some(([x, y]) => x === a && y === b);
-  const joints = session.joints && performance.now() < session.jointsUntil ? session.joints : null;
-  if (joints) {
-    if (shooting) return COLOURS[joints.elbow === "good" ? joints.arm : joints.elbow];
-    if (a >= 23) return COLOURS[joints.knee];
-    if ((a === 11 && (b === 12 || b === 23)) || (a === 12 && b === 24)) return COLOURS[joints.trunk];
-  }
-  return shooting ? "#FF4D00" : "#FFFFFF";
-}
-
 function draw(video, points) {
   const canvas = $("stage");
   if (canvas.width !== video.videoWidth) [canvas.width, canvas.height] = [video.videoWidth, video.videoHeight];
@@ -144,17 +120,9 @@ function draw(video, points) {
   const { width, height } = canvas;
   ctx.setTransform(-1, 0, 0, 1, width, 0);
   ctx.drawImage(video, 0, 0, width, height);
-  if (points) {
-    ctx.lineCap = "round";
-    ctx.lineWidth = Math.max(width / 130, 3);
-    for (const [a, b] of BONES) {
-      if (Math.min(points[a].visibility, points[b].visibility) < 0.5) continue;
-      ctx.strokeStyle = boneColour(a, b);
-      ctx.beginPath();
-      ctx.moveTo(points[a].x * width, points[a].y * height);
-      ctx.lineTo(points[b].x * width, points[b].y * height);
-      ctx.stroke();
-    }
+  if (points) { // for a few seconds after a shot, coloured by how each part did
+    const joints = performance.now() < session.jointsUntil ? session.joints : null;
+    drawBones(ctx, points, { left: 0, top: 0, width, height }, Math.max(width / 130, 3), session.hand, joints);
   }
   const rim = session.rim;
   if (rim) {

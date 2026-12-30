@@ -1,12 +1,16 @@
-// Slump-Buster: analyse an uploaded video or a YouTube link.
+// Slump-Buster: analyse a video file (on this device, else on the server) or a YouTube link.
+import { analyseOnDevice, DeviceError } from "./device-run.mjs";
 import { element, onSettingsChange, paint, request, say, settings } from "./settings.mjs";
 import { stopLive } from "./live/live.mjs";
+import { createReplay } from "./replay.mjs";
 import { lockValue, toBox, toNormalised } from "./tap.mjs";
 
 const $ = (id) => document.getElementById(id);
 let result = null;
 let jobId = null;
 let run = 0; // bumped by every new analysis, so older polling loops stop touching the page
+let analysis = null; // AbortController of the analysis in progress
+const replay = createReplay($("video"), $("overlay"));
 let lock = null; // the tapped player: {x, y, t}
 let model = null; // last answer from /api/model-status
 let modelTimer = null;
@@ -46,7 +50,19 @@ function setLock(next) {
   paintLock();
 }
 
+// Stop an analysis in progress and free the form.
+function cancelAnalysis() {
+  if (!analysis) return;
+  analysis.abort();
+  analysis = null;
+  run++;
+  progress(null);
+  $("status").textContent = "";
+  $("go").disabled = false;
+}
+
 $("file").addEventListener("change", () => {
+  cancelAnalysis();
   const file = $("file").files[0];
   if (preview.src) URL.revokeObjectURL(preview.src);
   if (file) preview.src = URL.createObjectURL(file);
@@ -86,6 +102,7 @@ onSettingsChange(() => {
   $("livepanel").classList.toggle("hidden", !live);
   $("form").classList.toggle("hidden", live);
   if (!live) { $("summary").classList.add("hidden"); stopLive(); }
+  if (live) { cancelAnalysis(); $("video").pause(); }
   if (live) $("results").classList.replace("flex", "hidden");
   else if (result) $("results").classList.replace("hidden", "flex");
   $("anglehint").textContent = HINTS[settings.angle];
@@ -125,10 +142,11 @@ function show(data) {
   const first = data.reps[0];
   const has = Boolean(first);
   const several = data.reps.length > 1;
-  // A review that finishes after switching to Rep-Counter waits until Slump-Buster is opened again.
+  // Results never cover Rep-Counter.
   if (settings.mode === "slump") $("results").classList.replace("hidden", "flex");
-  $("message").textContent = data.message || "";
-  $("message").classList.toggle("hidden", !data.message);
+  const notes = [data.notice, data.message].filter(Boolean).join(" ");
+  $("message").textContent = notes;
+  $("message").classList.toggle("hidden", !notes);
   for (const id of ["scoreboard", "fix", "metrics"]) $(id).classList.toggle("hidden", !has);
   $("replist").classList.toggle("hidden", !several);
   $("replist").classList.toggle("flex", several);
@@ -213,7 +231,7 @@ function showOutcomes(data) {
 // ---- replay video, which may arrive after the numbers --------------------------------------------
 function showVideo(state) {
   const ready = state === "ready";
-  $("video").classList.toggle("hidden", !ready);
+  $("videobox").classList.toggle("hidden", !ready);
   $("play").classList.toggle("hidden", !ready);
   $("videowait").classList.toggle("hidden", ready);
   $("videowait").classList.toggle("flex", !ready);
@@ -238,20 +256,21 @@ async function awaitVideo(mine, job) {
   }
 }
 
-// step: 0 sending or downloading, 1 tracking, 2 scoring; null hides the progress block.
-function progress(step, text = "") {
+// step: 0 sending, downloading or opening, 1 tracking, 2 scoring; null hides the progress block.
+function progress(step, text = "", local = false) {
   $("progress").classList.toggle("hidden", step === null);
   $("progress").classList.toggle("flex", step !== null);
   document.querySelectorAll("#progress li").forEach((item, i) => {
     item.dataset.state = i < step ? "done" : i === step ? "now" : "";
   });
+  $("firststep").textContent = local ? "Opening video" : "Downloading / Uploading";
   $("progresstext").textContent = text;
 }
 
 const STEPS = { "Tracking 3D pose": 1, "Scoring form": 2 };
 
 // fetch cannot report how much of a video has been sent; XMLHttpRequest can.
-const upload = (body, sent) => new Promise((resolve, reject) => {
+const upload = (body, sent, signal) => new Promise((resolve, reject) => {
   const xhr = new XMLHttpRequest();
   const fail = (message) => reject(new Error(message));
   xhr.open("POST", "/api/analyze");
@@ -260,6 +279,8 @@ const upload = (body, sent) => new Promise((resolve, reject) => {
   xhr.onload = () => (xhr.status < 300 && xhr.response ? resolve(xhr.response)
     : fail(typeof xhr.response?.detail === "string" ? xhr.response.detail : `Request failed (${xhr.status})`));
   xhr.onerror = () => fail("The upload was interrupted. Check the connection and try again.");
+  xhr.onabort = () => fail("Cancelled");
+  signal.addEventListener("abort", () => xhr.abort(), { once: true });
   xhr.send(body);
 });
 
@@ -267,60 +288,101 @@ const spokenFix = () => (result.summary.recurring && result.reps.length > 1 ? re
 
 $("play").addEventListener("click", () => {
   const video = $("video");
-  video.currentTime = 0;
+  video.currentTime = replay.clip?.start ?? 0;
   video.play();
   if (result.reps.length) say(spokenFix());
 });
 
+function present(data, job) {
+  jobId = job;
+  show(data);
+  if (result.reps.length && settings.mode === "slump") say(spokenFix());
+}
+
+// The file is read here; only the landmarks of each shot are sent.
+async function onDevice(file, fields, signal) {
+  const done = await analyseOnDevice(file, {
+    ...fields, signal, onStep: (step, text) => { if (!signal.aborted) progress(step, text, true); },
+  });
+  signal.throwIfAborted();
+  replay.show(file, { path: done.path, reps: done.result.reps, hand: fields.hand, slowmo: fields.slowmo,
+    start: done.start, end: done.end });
+  showVideo("ready");
+  present(done.result, done.sessionId);
+}
+
+async function onServer(body, mine, signal, notice) {
+  progress(0, body.has("file") ? "Uploading…" : "Starting…");
+  const job = await upload(body, (share) => mine === run && progress(0, `Uploading ${Math.round(share * 100)}%`), signal);
+  for (let errors = 0; mine === run;) {
+    await pause(400);
+    let state;
+    try { state = await request(`/api/jobs/${job.job_id}`, { signal }); errors = 0; }
+    catch (error) { if (!signal.aborted && ++errors < 5) continue; throw error; } // a phone's network can blink
+    if (mine !== run) return;
+    if (state.status === "error") throw new Error(state.error);
+    if (state.status === "done") {
+      const video = state.video ?? "ready";
+      if (video === "ready") $("video").src = state.result.video_url;
+      showVideo(video);
+      present({ ...state.result, notice }, job.job_id);
+      if (video === "rendering") awaitVideo(mine, job.job_id); // not awaited: results are usable now
+      return;
+    }
+    progress(STEPS[state.stage] ?? 0, `${state.stage}${state.frames ? ` (${state.frames} frames)` : ""}…`);
+  }
+}
+
 $("form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const body = new FormData(event.target);
-  const hasFile = $("file").files.length > 0;
-  if (!hasFile) body.delete("file");
-  if (hasFile === Boolean($("url").value.trim())) {
+  const file = $("file").files[0];
+  if (!file) body.delete("file");
+  if (Boolean(file) === Boolean($("url").value.trim())) {
     $("status").textContent = "Choose a video or paste a YouTube link (not both).";
     return;
   }
-  body.set("hand", settings.hand);
-  body.set("angle", settings.angle);
-  if (hasFile && lock) body.set("lock", lockValue(lock));
+  const fields = {
+    hand: settings.hand, angle: settings.angle, lock: file ? lock : null,
+    start: body.get("start").trim(), end: body.get("end").trim(), slowmo: Number(body.get("slowmo")),
+  };
+  body.set("hand", fields.hand);
+  body.set("angle", fields.angle);
+  if (fields.lock) body.set("lock", lockValue(fields.lock));
   say(" "); // phones only allow speech that was first started by a tap
+  cancelAnalysis();
   const mine = ++run;
+  const { signal } = analysis = new AbortController();
   result = null; // switching modes must not bring back the previous review
   showOutcomesCard();
   $("go").disabled = true;
   preview.pause();
   $("results").classList.replace("flex", "hidden");
-  $("video").removeAttribute("src");
-  $("video").load();
+  replay.clear();
   $("status").textContent = "";
-  progress(0, hasFile ? "Uploading…" : "Starting…");
   try {
-    const job = await upload(body, (share) => progress(0, `Uploading ${Math.round(share * 100)}%`));
-    for (let errors = 0; ;) {
-      await pause(400);
-      let state;
-      try { state = await request(`/api/jobs/${job.job_id}`); errors = 0; }
-      catch (error) { if (++errors < 5) continue; throw error; } // a phone's network can blink
-      if (state.status === "error") throw new Error(state.error);
-      if (state.status === "done") {
-        jobId = job.job_id;
-        const video = state.video ?? "ready";
-        if (video === "ready") $("video").src = state.result.video_url;
-        showVideo(video);
-        show(state.result);
-        if (result.reps.length && settings.mode === "slump") say(spokenFix());
-        if (video === "rendering") awaitVideo(mine, job.job_id); // not awaited: results are usable now
-        break;
+    let notice = "";
+    if (file) {
+      try { await onDevice(file, fields, signal); }
+      catch (error) {
+        if (!(error instanceof DeviceError) || mine !== run) throw error;
+        console.warn(error.message);
+        notice = `Couldn't analyze on this device (${error.message}), so the video was uploaded to the server.`;
+        $("status").textContent = notice.replace("was uploaded", "is being uploaded");
+        await onServer(body, mine, signal, notice);
       }
-      progress(STEPS[state.stage] ?? 0, `${state.stage}${state.frames ? ` (${state.frames} frames)` : ""}…`);
-    }
+    } else await onServer(body, mine, signal, notice);
+    if (mine !== run) return;
+    $("status").textContent = "";
     $("results").scrollIntoView({ behavior: "smooth" });
   } catch (error) {
-    $("status").textContent = error.message;
+    if (mine === run) $("status").textContent = error.message;
   } finally {
-    progress(null);
-    $("go").disabled = false;
+    if (mine === run) {
+      analysis = null;
+      progress(null);
+      $("go").disabled = false;
+    }
   }
 });
 

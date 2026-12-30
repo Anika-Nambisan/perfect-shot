@@ -9,7 +9,7 @@ const TAKEOVER_MARGIN = 0.5; // ...and someone else reaches this much higher
 const TAP_WAIT_S = 1;
 const WRIST = { left: 15, right: 16 };
 
-function person(pose, hand, aspect) {
+export function person(pose, hand, aspect) {
   const points = pose.landmarks;
   const visibility = (j) => points[j].visibility ?? 1;
   const mid = (a, b) => [(points[a].x + points[b].x) / 2, (points[a].y + points[b].y) / 2];
@@ -154,7 +154,7 @@ export class ShooterLock {
 const zeros = (n) => Array.from({ length: 33 }, () => Array(n).fill(0));
 
 // One RepDetector frame for a person, or an empty frame if they were not seen.
-function frame(pose, t) {
+export function toFrame(pose, t) {
   const world = pose?.worldLandmarks, image = pose?.landmarks;
   return {
     t,
@@ -174,7 +174,7 @@ export function feedReps(detectors, lock, poses, t, newDetector) {
   let shot = null;
   for (const [id, detector] of detectors) {
     if (!lock.tracks.some((track) => track.id === id)) { detectors.delete(id); continue; }
-    const event = detector.push(frame(seen.get(id), t));
+    const event = detector.push(toFrame(seen.get(id), t));
     if (event && id === lock.trackId) shot = event;
   }
   return shot;

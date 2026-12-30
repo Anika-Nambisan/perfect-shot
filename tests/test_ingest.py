@@ -56,10 +56,14 @@ def test_extract_on_video_without_people(tmp_path):
 
 @pytest.fixture
 def local_site(tmp_path):
-    """Serves one 6-second video, so the downloader can be tested without the internet."""
+    """Serves a 6-second AV1 video (as YouTube often sends) to test the downloader without the internet."""
     site = tmp_path / "site"
     site.mkdir()
-    make_video(site / "clip.mp4", seconds=6)
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=320x240:r=30:d=3",
+                    "-f", "lavfi", "-i", "color=c=white:s=320x240:r=30:d=3",
+                    "-filter_complex", "concat=n=2", "-c:v", "libsvtav1", "-pix_fmt", "yuv420p",
+                    str(site / "clip.mp4")], check=True)
     handler = functools.partial(SimpleHTTPRequestHandler, directory=str(site))
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -68,16 +72,42 @@ def local_site(tmp_path):
 
 
 @pytest.mark.parametrize("start,end,seconds", [(2.0, 4.0, 2.0), (None, None, 6.0)])
-def test_download_section_with_bundled_ffmpeg(local_site, tmp_path, start, end, seconds):
+def test_download_section_with_bundled_ffmpeg(local_site, tmp_path, monkeypatch, start, end, seconds):
+    # A bare file has no listed height, so the YouTube format filter would reject it.
+    monkeypatch.setattr(ingest, "YOUTUBE_FORMAT", "best")
     folder = tmp_path / "out"
     folder.mkdir()
-    times = [t for t, _ in read_frames(ingest.fetch(local_site, folder, start, end))]
+    frames = list(read_frames(ingest.fetch(local_site, folder, start, end)))
+    times = [t for t, _ in frames]
+    assert times[0] == pytest.approx(0.0, abs=0.05)  # a section's clock restarts at `start`
     assert times[-1] - times[0] == pytest.approx(seconds, abs=0.2)
+    # The picture turns from black to white 3 s into the source.
+    white = next(t for t, frame in frames if frame.mean() > 128)
+    assert white == pytest.approx(3.0 - (start or 0.0), abs=0.1)
 
 
-@pytest.mark.parametrize("codec", ["libx265", "libvpx-vp9"])
+def test_downloads_are_480p_video_only_and_fetch_just_the_window(tmp_path):
+    options = ingest.download_options(tmp_path, 12.0, 20.0)
+    assert options["format"] == ("bestvideo[height<=480][ext=mp4]/best[height<=480][ext=mp4]"
+                                 "/best[height<=480]")
+    assert list(options["download_ranges"]({}, None)) == [{"start_time": 12.0, "end_time": 20.0}]
+    assert options["force_keyframes_at_cuts"]
+    assert "download_ranges" not in ingest.download_options(tmp_path, None, None)
+
+
+def test_a_downloaded_window_is_not_cut_again_and_the_tap_time_follows_it(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(ingest, "download_youtube", lambda url, folder, start, end: folder / "clip.mp4")
+    monkeypatch.setattr(ingest, "normalize", lambda video, folder, *trim: seen.update(trim=trim) or video)
+    monkeypatch.setattr(ingest, "extract_pose", lambda *a, **k: seen.update(lock=k["lock"]))
+    monkeypatch.setattr(ingest, "detect", lambda sequence, hand: (sequence, [], []))
+    ingest.analyze_source("https://youtu.be/x", tmp_path, start="0:12", end="0:20", lock=(0.5, 0.5, 13.0))
+    assert seen == {"trim": (None, None), "lock": (0.5, 0.5, 1.0)}
+
+
+@pytest.mark.parametrize("codec", ["libx265", "libvpx-vp9", "libsvtav1"])
 def test_phone_and_youtube_codecs_become_small_15_fps_h264(tmp_path, codec):
-    source = tmp_path / "in.mov" if codec == "libx265" else tmp_path / "in.webm"
+    source = tmp_path / {"libx265": "in.mov", "libvpx-vp9": "in.webm", "libsvtav1": "in.mp4"}[codec]
     subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "lavfi",
                     "-i", "color=c=gray:s=1080x1920:r=60:d=3", "-c:v", codec, "-pix_fmt", "yuv420p", str(source)],
                    check=True)

@@ -14,6 +14,11 @@ class Label(BaseModel):
     outcome: Literal["make", "miss", "skip"]
 
 
+def upload_key(digest: str, start: str, end: str, hand: str) -> str:
+    """The training-data key of an uploaded or on-device clip, from the SHA-1 of its file."""
+    return "|".join(["upload", digest, start, end, hand])
+
+
 def build_router(get_job) -> APIRouter:
     """get_job(job_id) -> None, or {"shots": [(features, sequence)], "angle", "source_key", "labels": {}}."""
     router = APIRouter(prefix="/api")

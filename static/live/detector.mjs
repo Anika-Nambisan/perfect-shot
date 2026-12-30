@@ -120,6 +120,15 @@ export class RepDetector {
   push(frame) {
     this.frames.push(frame);
     while (frame.t - this.frames[0].t > BUFFER_S) this.frames.shift();
+    return this.find(frame.t);
+  }
+
+  // The video has ended: report a shot that was still waiting for later frames to confirm it.
+  flush() {
+    return this.find(Infinity);
+  }
+
+  find(now) {
     if (this.frames.length < 5) return null;
     const clean = smooth(this.frames);
     const { t, valid, overHead, overShoulder, elbow, knee } = signals(clean, this.hand);
@@ -130,7 +139,7 @@ export class RepDetector {
       if (t[first] - this.lastRelease < COOLDOWN_S) continue;
       const span = range(first, last).filter((i) => above[i] && t[i] - t[first] <= RELEASE_SEARCH_S);
       const fastest = argBest(span, (i) => speed[i]);
-      if (speed[fastest] < MIN_EXTENSION_SPEED || frame.t - t[fastest] < CONFIRM_S) continue;
+      if (speed[fastest] < MIN_EXTENSION_SPEED || now - t[fastest] < CONFIRM_S) continue;
       const follow = range(fastest, t.length - 1).filter((i) => t[i] - t[fastest] <= 0.3 && above[i]);
       const most = Math.max(...follow.map((i) => elbow[i]));
       const release = follow.find((i) => elbow[i] >= most - 5);

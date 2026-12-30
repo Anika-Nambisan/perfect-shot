@@ -1,4 +1,8 @@
-"""Score shots detected in the browser, and keep the auto-judged ones for training."""
+"""Score shots detected in the browser, and keep the auto-judged ones for training.
+
+A session is either a live camera session, or (with `clip`) one video file analysed on the device,
+whose shots are labelled through /api/label like those of a server job.
+"""
 import re
 import threading
 from collections import OrderedDict
@@ -8,7 +12,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
 
 from . import baseline as baselines
-from . import coach, realdata, retrain, status
+from . import coach, ingest, labels, realdata, retrain, status
 from .baseline import ANGLES
 from .events import Rep
 from .metrics import rep_metrics
@@ -28,6 +32,13 @@ class Frame(BaseModel):
     vis: list[float] = Field(min_length=33, max_length=33)
 
 
+class Clip(BaseModel):
+    """A video file that stayed on the device: the SHA-1 of its bytes and the range analysed."""
+    digest: str = Field(pattern=r"^[0-9a-f]{40}$")
+    start: str = Field("", max_length=16)
+    end: str = Field("", max_length=16)
+
+
 class Shot(BaseModel):
     session_id: str
     hand: str
@@ -37,6 +48,7 @@ class Shot(BaseModel):
     dip: int
     set_point: int
     release: int
+    clip: Clip | None = None
 
 
 class Outcome(BaseModel):
@@ -76,13 +88,23 @@ def build_router(get_model) -> APIRouter:
             raise HTTPException(422, "Bad session id")
         if not 0 <= shot.dip <= shot.set_point <= shot.release < len(shot.frames) or shot.dip == shot.release:
             raise HTTPException(422, "Shot events are out of order")
+        key = None
+        if shot.clip:
+            try:
+                ingest.parse_time(shot.clip.start), ingest.parse_time(shot.clip.end)
+            except ValueError as error:
+                raise HTTPException(422, str(error))
+            key = labels.upload_key(shot.clip.digest, shot.clip.start, shot.clip.end, shot.hand)
         seq = smooth(_sequence(shot))
         rep = Rep(1, shot.dip, shot.set_point, shot.release,
                   float(seq.t[shot.dip]), float(seq.t[shot.set_point]), float(seq.t[shot.release]))
         features, motion = rep_metrics(seq, rep, shot.hand), rep_sequence(seq, rep, shot.hand)
         assessment = coach.assess(features, motion, shot.angle, get_model(), baselines.load())
         with lock:
-            session = sessions.setdefault(shot.session_id, {"angle": shot.angle, "reps": []})
+            session = sessions.setdefault(shot.session_id,
+                                          {"angle": shot.angle, "reps": [], "source_key": key, "labels": {}})
+            if session["source_key"] != key or (key and session["angle"] != shot.angle):
+                raise HTTPException(409, "This session belongs to another video or setup")
             sessions.move_to_end(shot.session_id)
             while len(sessions) > MAX_SESSIONS:
                 sessions.popitem(last=False)
@@ -102,6 +124,8 @@ def build_router(get_model) -> APIRouter:
             session = sessions.get(outcome.session_id)
             if not session or not 0 <= outcome.rep_id < len(session["reps"]):
                 raise HTTPException(404, "Unknown shot")
+            if session["source_key"]:
+                raise HTTPException(409, "Label the shots of a video with /api/label")
             if session["angle"] != "90":
                 raise HTTPException(409, "Makes are only tracked from the 90 degree side view")
             if not retrain.enabled():  # public servers keep no training data
@@ -116,4 +140,15 @@ def build_router(get_model) -> APIRouter:
             retrain.schedule(background_tasks)
         return {"saved": len(judged)}
 
+    def clip_job(session_id: str) -> dict | None:
+        """What /api/label needs for a video analysed on the device (see labels.build_router)."""
+        with lock:
+            session = sessions.get(session_id)
+            if not session or not session["source_key"]:
+                return None
+            sessions.move_to_end(session_id)
+            return {"shots": [r["shot"] for r in session["reps"]], "angle": session["angle"],
+                    "source_key": session["source_key"], "labels": session["labels"]}
+
+    router.clip_job = clip_job
     return router

@@ -16,8 +16,9 @@ from .pose import MAX_FPS, MAX_SIDE, extract_pose
 YOUTUBE_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "www.youtube-nocookie.com"}
 LABELS = ("benchmark", "make", "miss")
 MAX_DOWNLOAD_S = 600
-WHOLE_VIDEO_S = 180  # up to this long, fetching everything and cutting locally is over twice as fast
 TRANSCODE_TIMEOUT_S = 180
+# Video only, never above 480p: nothing here listens to the audio, and larger streams are slow to fetch.
+YOUTUBE_FORMAT = "bestvideo[height<=480][ext=mp4]/best[height<=480][ext=mp4]/best[height<=480]"
 
 
 def parse_time(value) -> float | None:
@@ -44,7 +45,7 @@ def download_options(folder: Path, start: float | None, end: float | None) -> di
     # so the pip-installed ffmpeg also has to be registered in its context variable.
     FFmpegPostProcessor._ffmpeg_location.set(ffmpeg)
     options = {
-        "format": "bv*[height<=720][vcodec^=avc1]/bv*[height<=720][ext=mp4]/bv*[height<=720]/b[height<=720]/b",
+        "format": YOUTUBE_FORMAT,
         "outtmpl": str(folder / "%(id)s.%(ext)s"),
         "noplaylist": True,
         "quiet": True,
@@ -77,17 +78,11 @@ def fetch(url: str, folder: Path, start: float | None, end: float | None) -> Pat
     return max(files, key=lambda p: p.stat().st_size)
 
 
-def download_youtube(url: str, folder: Path, start: float | None, end: float | None) -> tuple[Path, bool]:
-    """Download video only (no audio). Returns (path, whether it is already cut to start/end)."""
+def download_youtube(url: str, folder: Path, start: float | None, end: float | None) -> Path:
+    """Download video only. With start or end, only that window is fetched and the file begins at start."""
     if not is_youtube_url(url):
         raise ValueError("Only YouTube URLs are accepted")
-    cut = start is not None or end is not None
-    if cut:
-        download_options(folder, start, end)  # rejects a bad range before going online
-        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 20}) as ydl:
-            duration = ydl.extract_info(url, download=False, process=False).get("duration")
-        cut = not duration or duration > WHOLE_VIDEO_S
-    return fetch(url, folder, *((start, end) if cut else (None, None))), cut
+    return fetch(url, folder, start, end)
 
 
 def normalize(video: Path, folder: Path, start: float | None = None, end: float | None = None) -> Path:
@@ -123,13 +118,14 @@ def analyze_source(source: str, workdir: Path, hand="right", start=None, end=Non
         raise ValueError("end must be after start")
     if source.startswith(("http://", "https://")):
         on_stage("Downloading video")
-        video, cut = download_youtube(source, workdir, start, end)
+        video = download_youtube(source, workdir, start, end)
+        trim = (None, None)  # only the requested window was fetched
     else:
-        video, cut = Path(source), False
+        video, trim = Path(source), (start, end)
         if not video.is_file():
             raise ValueError(f"No such file: {source}")
     on_stage("Reading video")
-    video = normalize(video, workdir, *((None, None) if cut else (start, end)))
+    video = normalize(video, workdir, *trim)
     if lock is not None:
         lock = (lock[0], lock[1], lock[2] - (start or 0.0))  # the working copy starts at `start`
     start = end = None

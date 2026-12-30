@@ -1,8 +1,10 @@
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
 
+import numpy
 import pytest
 
 from app.events import detect
@@ -55,7 +57,7 @@ def test_rejects_hidden_feet_once():
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import main, realdata, retrain  # noqa: E402
+from app import labels, main, realdata, retrain  # noqa: E402
 
 client = TestClient(main.app)
 
@@ -94,7 +96,7 @@ def test_make_and_miss_are_saved_for_training_and_can_be_corrected(server):
     assert result(0, "make").json() == {"saved": 1}
     assert result(1, "miss").json() == {"saved": 2}
     assert result(1, "make").json() == {"saved": 2}
-    with __import__("numpy").load(server / "11111111.npz") as saved:
+    with numpy.load(server / "11111111.npz") as saved:
         assert list(saved["made"]) == [1, 1] and saved["sequences"].shape == (2, 6, 24)
     result(0, "unknown")
     assert result(1, "unknown").json() == {"saved": 0} and not (server / "11111111.npz").exists()
@@ -147,3 +149,59 @@ def test_public_server_keeps_no_training_data(server, monkeypatch):
     assert client.post("/api/rep-result", json=body).json() == {"saved": 0}
     assert not (server / "44444444.npz").exists()
     assert client.post("/api/label", json={"job_id": "x", "rep": 0, "outcome": "make"}).status_code == 403
+
+
+def test_on_device_analysis_logic(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    shots = tmp_path / "shots.json"
+    shots.write_text(json.dumps({"frames": frames(make_shots(dips=(1.5, 5.0)))}))
+    result = subprocess.run([node, "--test", str(RUNNER.parent / "device.test.mjs")], capture_output=True, text=True,
+                            env={**os.environ, "SHOTS": str(shots)})
+    assert result.returncode == 0, result.stdout[-3000:]
+
+
+# ---- videos analysed on the device -------------------------------------------------------------
+
+CLIP = {"digest": "ab" * 20, "start": "0:01", "end": "0:30"}
+
+
+def test_shots_of_a_video_on_the_device_are_labelled(server):
+    session = "55" * 16
+    for _ in range(2):
+        assert client.post("/api/score-rep", json=payload(angle="45", session=session, clip=CLIP)).status_code == 200
+    label = lambda rep, outcome: client.post("/api/label", json={"job_id": session, "rep": rep, "outcome": outcome})
+    assert label(1, "miss").json() == {"saved": 1}
+    assert label(0, "make").json() == {"saved": 2}
+    # The same key an upload of this file would get, so analysing it either way replaces its labels.
+    key = labels.upload_key(CLIP["digest"], "0:01", "0:30", "right")
+    saved = server / f"{key[5:]}.npz"
+    with numpy.load(saved) as data:
+        assert list(data["made"]) == [1, 0]
+    assert label(2, "make").status_code == 422
+    assert label(0, "skip").json() == {"saved": 1} and label(1, "skip").json() == {"saved": 0}
+    assert not saved.exists()
+
+
+def test_only_video_sessions_take_labels(server, monkeypatch):
+    live_session, video = "66" * 16, "77" * 16
+    client.post("/api/score-rep", json=payload(session=live_session))
+    client.post("/api/score-rep", json=payload(session=video, clip=CLIP))
+    label = lambda job: client.post("/api/label", json={"job_id": job, "rep": 0, "outcome": "make"})
+    assert label(live_session).status_code == 404
+    # Neither kind of session can be turned into, or mixed with, the other.
+    assert client.post("/api/rep-result",
+                       json={"session_id": video, "rep_id": 0, "result": "make"}).status_code == 409
+    assert client.post("/api/score-rep", json=payload(session=live_session, clip=CLIP)).status_code == 409
+    assert client.post("/api/score-rep", json=payload(session=video)).status_code == 409
+    other = {**CLIP, "digest": "cd" * 20}
+    assert client.post("/api/score-rep", json=payload(session=video, clip=other)).status_code == 409
+    monkeypatch.setenv("PERFECT_SHOT_TRAINING", "0")
+    assert label(video).status_code == 403
+    assert not list(server.glob("*.npz"))
+
+
+@pytest.mark.parametrize("clip", [{"digest": "../etc"}, {"digest": "ab" * 20, "start": "soon"}, {}])
+def test_bad_clips_are_refused(server, clip):
+    assert client.post("/api/score-rep", json=payload(clip=clip)).status_code == 422

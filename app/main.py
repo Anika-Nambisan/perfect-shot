@@ -71,7 +71,7 @@ def source_key(source: str, options: dict) -> str:
             while chunk := handle.read(1 << 20):
                 digest.update(chunk)
         source = digest.hexdigest()
-    return "|".join(["upload", source, options["start"], options["end"], options["hand"]])
+    return labels.upload_key(source, options["start"], options["end"], options["hand"])
 
 
 def parse_lock(text: str) -> tuple[float, float, float] | None:
@@ -201,7 +201,10 @@ def pose_model():
     return FileResponse(POSE_MODEL, media_type="application/octet-stream")
 
 
-app.include_router(build_router(lambda: current_model()))
-app.include_router(labels.build_router(lambda job_id: jobs[job_id] if "shots" in jobs.get(job_id, {}) else None))
+live_router = build_router(lambda: current_model())
+app.include_router(live_router)
+# Labels are for server jobs, and for clips analysed on the device (their session id stands in for a job id).
+app.include_router(labels.build_router(
+    lambda job_id: jobs[job_id] if "shots" in jobs.get(job_id, {}) else live_router.clip_job(job_id)))
 app.mount("/vendor/tasks-vision", StaticFiles(directory=VISION, check_dir=False), name="vision")
 app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
