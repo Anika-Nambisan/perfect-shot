@@ -1,0 +1,10 @@
+**
+!app
+!config
+!scripts
+!static
+!requirements.txt
+!package.json
+!package-lock.json
+**/__pycache__
+**/*.pyc

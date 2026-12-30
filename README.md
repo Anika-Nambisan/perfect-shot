@@ -1,6 +1,16 @@
 # The Perfect Shot
 
+[![CI](https://github.com/Anika-Nambisan/perfect-shot/actions/workflows/ci.yml/badge.svg)](https://github.com/Anika-Nambisan/perfect-shot/actions/workflows/ci.yml)
+
 Mobile-first basketball shooting-form analyzer. See [ARCHITECTURE.md](ARCHITECTURE.md) for how it works.
+
+## Run with Docker
+```bash
+docker build -t perfect-shot . && docker run --rm -p 8000:8000 perfect-shot
+```
+Then open http://localhost:8000. The container is set up for a public portfolio: YouTube import and retraining are
+both **off** (`PERFECT_SHOT_YOUTUBE=0`, `PERFECT_SHOT_TRAINING=0`; pass `-e ...=1` to turn one on). Phones need https
+for the camera, so put it behind a host or proxy that provides it. There is no login.
 
 ## Setup
 Developed on macOS (Apple silicon) with Python 3.15.
@@ -17,6 +27,9 @@ curl -L -o models/pose_landmarker_full.task https://storage.googleapis.com/media
 .venv/bin/uvicorn app.main:app --port 8000
 ```
 The model trains itself on first use, which takes about a minute.
+
+In Slump-Buster mode, tap yourself in the preview if other people are in view, and mark each shot **Make**, **Miss** or
+**Skip** under the results. Each label retrains the model in the background.
 
 ## Use it on your phone (live Rep-Counter)
 Phones only allow camera access over https, so run this on a computer on the same Wi-Fi:
@@ -58,5 +71,17 @@ YouTube's terms restrict downloading. Set `PERFECT_SHOT_YOUTUBE=0` to turn off U
 ## Develop
 ```bash
 .venv/bin/pytest              # needs Node for the live-mode tests
+.venv/bin/pip install ruff && .venv/bin/ruff check .
+.venv/bin/python scripts/train.py --smoke-test
 npm run css                   # only after changing classes in static/
 ```
+
+## CI
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main` and `feat/*` and on every pull
+request, in two jobs:
+* **Lint and test:** `ruff check .`, the full `pytest` suite, and a small training run that must export a model and
+  write `eval_report.json`.
+* **Build the container:** builds the Docker image, starts it, and checks that the app answers with YouTube and
+  retraining off.
+
+It verifies that the app can be deployed; it does not deploy anywhere.

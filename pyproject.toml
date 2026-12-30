@@ -1,0 +1,8 @@
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["node_modules", "data", "models"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]  # real mistakes and basic style; newer ruff releases enable far more by default
+ignore = ["E731"]         # short local lambdas are used on purpose
