@@ -36,8 +36,8 @@ For each approved clip:
    - `make` / `miss`: only if every shot in the range visibly had that result.
    - `unsure`: the script discards it. Never guess an outcome.
 
-The script enforces the quality gates and prints why it rejects a shot: joint visibility at least 0.75, shooter at
-least 30% of frame height, camera held still, and neither league more than 5 shots ahead. Do not work around a gate,
+The script enforces the quality gates and prints why it rejects a shot: joint visibility at least 0.75, both ankles at
+least 0.70, shooter at least 30% of frame height, human body proportions, camera held still, and neither league more than 5 shots ahead. Do not work around a gate,
 lower a threshold, or pass `--allow-imbalance` or `--force` unless the user's request says to.
 
 ## Retrain once, then report

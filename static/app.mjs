@@ -105,7 +105,7 @@ function showMetrics(rep) {
       box.append(element("h2", "label pt-3", "Shot mechanics"));
       continue;
     }
-    const row = element("div", "flex items-start justify-between gap-3 border-t border-smoke pt-3");
+    const row = element("div", "flex items-start justify-between gap-3 border-t border-line pt-3");
     const left = element("div", "");
     const shaky = result.angle === "front" && (key === "elbow_release" || key === "knee_dip");
     left.append(element("div", "font-semibold", m.label),
@@ -125,7 +125,8 @@ function show(data) {
   const first = data.reps[0];
   const has = Boolean(first);
   const several = data.reps.length > 1;
-  $("results").classList.replace("hidden", "flex");
+  // A review that finishes after switching to Rep-Counter waits until Slump-Buster is opened again.
+  if (settings.mode === "slump") $("results").classList.replace("hidden", "flex");
   $("message").textContent = data.message || "";
   $("message").classList.toggle("hidden", !data.message);
   for (const id of ["scoreboard", "fix", "metrics"]) $(id).classList.toggle("hidden", !has);
@@ -166,7 +167,7 @@ function showOutcomesCard() {
 }
 
 function outcomeRow(job, rep, index) {
-  const row = element("div", "flex flex-wrap items-center justify-between gap-2 border-t border-smoke pt-3");
+  const row = element("div", "flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3");
   const pills = element("div", "pills");
   const error = element("p", "w-full text-sm text-stop empty:hidden", "");
   error.setAttribute("role", "alert");
@@ -260,6 +261,8 @@ $("form").addEventListener("submit", async (event) => {
   if (hasFile && lock) body.set("lock", lockValue(lock));
   say(" "); // phones only allow speech that was first started by a tap
   const mine = ++run;
+  result = null; // switching modes must not bring back the previous review
+  showOutcomesCard();
   $("go").disabled = true;
   preview.pause();
   $("results").classList.replace("flex", "hidden");
@@ -278,7 +281,7 @@ $("form").addEventListener("submit", async (event) => {
         if (video === "ready") $("video").src = state.result.video_url;
         showVideo(video);
         show(state.result);
-        if (result.reps.length) say(spokenFix());
+        if (result.reps.length && settings.mode === "slump") say(spokenFix());
         if (video === "rendering") awaitVideo(mine, job.job_id); // not awaited: results are usable now
         break;
       }

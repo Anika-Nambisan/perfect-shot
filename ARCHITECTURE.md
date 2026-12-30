@@ -194,8 +194,8 @@ ranges are safer.
 Every stored shot is tagged with `player`, `league` (`NBA`, `WNBA` or `user`) and `outcome` (`make`, `miss` or
 `benchmark`). Benchmark shots are elite form with no outcome: they move the target windows and never train the network.
 
-**Quality gates** (`scripts/harvest_training_data.py`): joint visibility of at least 0.75, standing height (estimated from nose to ankle) of at
-least 30% of the frame, and a still camera, judged by following background features around each shot (a plain
+**Quality gates** (`scripts/harvest_training_data.py`): joint visibility of at least 0.75, both ankles visible at 0.70 or more, standing height (estimated from
+nose to ankle) of at least 30% of the frame, human proportions (torso and leg against height and each other), and a still camera, judged by following background features around each shot (a plain
 background cannot be confirmed and is rejected). Clips with an unsure outcome are discarded. The `/harvest-shots`
 skill runs the whole flow in a separate context and stops for approval before any download.
 

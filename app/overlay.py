@@ -11,7 +11,7 @@ LIMBS = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23), (12, 24), (
 ARM = {"right": (12, 14, 16), "left": (11, 13, 15)}
 LEG = {"right": (24, 26, 28), "left": (23, 25, 27)}
 # BGR
-ORANGE, WHITE, NEUTRAL, PILL, MUTED = (0, 107, 255), (255, 255, 255), (222, 218, 214), (30, 28, 28), (159, 152, 152)
+ORANGE, WHITE, NEUTRAL, PILL, MUTED = (0, 77, 255), (255, 255, 255), (222, 218, 214), (30, 28, 28), (159, 152, 152)
 # Joint states from status.joint_status: in range, out of range, behind the #1 fix.
 STATUS_COLOURS = {"good": (88, 209, 48), "drift": (10, 214, 255), "miss": (58, 69, 255)}
 TRUNK_JOINTS = {11, 12, 23, 24}
@@ -173,13 +173,13 @@ def pill(frame, x: int, y: int, width: int, height: int, opacity: float = 0.8) -
 
 
 def draw_hud(frame, count: int, phase: str, elbow: float | None, knee: float | None, unit: float,
-             colours=(ORANGE, NEUTRAL)) -> None:
+             colours=(NEUTRAL, NEUTRAL)) -> None:
     font = cv2.FONT_HERSHEY_SIMPLEX
     width = int(min(frame.shape[1] - 16, 400 * unit))
     x, y, height = (frame.shape[1] - width) // 2, int(10 * unit), int(64 * unit)
     pill(frame, x, y, width, height)
     show = lambda value: "--" if value is None else f"{value:.0f}\u00b0"
-    cells = (("REP", str(count), WHITE, 0.0, 0.16), ("PHASE", phase or "READY", ORANGE if phase else MUTED, 0.16, 0.62),
+    cells = (("REP", str(count), WHITE, 0.0, 0.16), ("PHASE", phase or "READY", WHITE if phase else MUTED, 0.16, 0.62),
              ("ELBOW", show(elbow), colours[0], 0.62, 0.81), ("KNEE", show(knee), colours[1], 0.81, 1.0))
     inner_x, inner = x + int(14 * unit), width - int(28 * unit)
     for label, value, colour, left, right in cells:
@@ -212,7 +212,7 @@ def annotate(frame: np.ndarray, seq: PoseSequence, i: int, hand: str, sig: dict,
         if min(vis[j] for j in LEG[hand]) > 0.5:
             knee = float(sig["knee"][i])
             draw_angle(out, points, vis, LEG[hand], knee, unit, knee_colour)
-    draw_hud(out, count, phase, elbow, knee, unit, (elbow_colour, knee_colour))
+    draw_hud(out, count, phase, elbow, knee, unit, (elbow_colour, knee_colour) if status else (NEUTRAL, NEUTRAL))
     return out
 
 

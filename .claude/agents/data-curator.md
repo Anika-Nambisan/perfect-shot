@@ -23,7 +23,8 @@ The roster is `config/elite_shooters.json`: 8 NBA and 8 WNBA shooters.
    slow-motion footage (otherwise timing is wrong).
 
 ## Quality gates
-The script rejects shots with joint visibility under 0.75, a shooter under 30% of frame height, or a moving camera.
+The script rejects shots with joint visibility under 0.75, an ankle under 0.70, a shooter under 30% of frame height,
+implausible body proportions, or a moving camera.
 Retraining (`scripts/train.py`) keeps the old model if the Brier score gets worse. Do not override either unasked.
 
 ## Balance

@@ -112,6 +112,30 @@ def test_small_or_poorly_seen_shooters_are_rejected():
     assert "frame height" in harvest.quality_problem(seq, reps[0], 0.9, frames)
 
 
+def test_cropped_or_stretched_skeletons_are_rejected():
+    from app.events import detect
+    from tests.synth import make_shots
+
+    seq, reps, _ = detect(make_shots(dips=(1.5,)))
+    frames = dict(enumerate(pictures([0, 0])))
+    seq.image[..., 1] = 0.5 + seq.world[..., 1] * 0.45
+    problem = lambda: harvest.quality_problem(seq, reps[0], 0.9, frames)
+    good_image, good_vis = seq.image.copy(), seq.vis.copy()
+    assert problem() is None
+
+    seq.vis[:, 27] = 0.69  # one ankle barely seen
+    assert "ankle" in problem()
+    seq.vis[:] = good_vis
+
+    hips = good_image[:, [23, 24]].mean(1, keepdims=True)
+    for legs in (3.0, 0.3):  # legs far too long, then far too short, for the torso
+        seq.image[:, 25:29] = hips + (good_image[:, 25:29] - hips) * legs
+        assert "proportions" in problem()
+    seq.image[:] = good_image
+    seq.image[:, [11, 12]] = hips + (good_image[:, [11, 12]] - hips) * 2.5  # stretched upper body
+    assert "proportions" in problem()
+
+
 def test_unsure_outcomes_are_discarded_without_downloading(monkeypatch, capsys):
     monkeypatch.setattr(harvest.ingest, "analyze_source", lambda *a, **k: pytest.fail("downloaded"))
     args = ["--add", "https://youtu.be/x", "--player", "Sue Bird", "--label", "unsure"]

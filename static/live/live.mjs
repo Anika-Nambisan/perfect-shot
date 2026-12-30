@@ -95,6 +95,7 @@ function counter() {
   const made = session.reps.filter((r) => r.result === "make").length;
   const judged = session.reps.filter((r) => r.result === "make" || r.result === "miss").length;
   $("livecount").textContent = target ? `${session.reps.length}/${target}` : `${session.reps.length}`;
+  $("repring").style.strokeDashoffset = target ? 100 - 100 * Math.min(session.reps.length / target, 1) : 100;
   $("livemakes").textContent = session.angle === "90" ? `${made} of ${judged} in` : "Form Only";
 }
 
@@ -124,7 +125,7 @@ const colourFor = (score) => (score >= 85 ? "green" : score >= 65 ? "amber" : "r
 const STATUS = { green: "Great form", amber: "Adjust", red: "Fix this" };
 
 // ---- drawing: mirrored, like a selfie ----------------------------------------------------------
-// Orange shooting arm, neutral elsewhere; for a few seconds after a shot, coloured by how each part did.
+// Infrared-orange shooting arm, neutral elsewhere; for a few seconds after a shot, coloured by how each part did.
 function boneColour(a, b) {
   const shooting = ARM[session.hand].some(([x, y]) => x === a && y === b);
   const joints = session.joints && performance.now() < session.jointsUntil ? session.joints : null;
@@ -133,7 +134,7 @@ function boneColour(a, b) {
     if (a >= 23) return COLOURS[joints.knee];
     if ((a === 11 && (b === 12 || b === 23)) || (a === 12 && b === 24)) return COLOURS[joints.trunk];
   }
-  return shooting ? "#FF6B00" : "#f5f5f7";
+  return shooting ? "#FF4D00" : "#FFFFFF";
 }
 
 function draw(video, points) {
@@ -157,7 +158,7 @@ function draw(video, points) {
   }
   const rim = session.rim;
   if (rim) {
-    ctx.strokeStyle = "#f97316";
+    ctx.strokeStyle = "#FFFFFF";
     ctx.lineWidth = 4;
     ctx.beginPath();
     ctx.moveTo(rim.x - rim.width / 2, rim.y);
@@ -166,7 +167,7 @@ function draw(video, points) {
   }
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   if (session.tap && performance.now() < session.tap.until) { // where the last tap landed
-    ctx.strokeStyle = "#FF6B00";
+    ctx.strokeStyle = "#FFFFFF";
     ctx.lineWidth = Math.max(width / 100, 4);
     ctx.beginPath();
     ctx.arc((1 - session.tap.x) * width, session.tap.y * height, width / 18, 0, 2 * Math.PI);
@@ -453,7 +454,7 @@ function summary(done, words) {
     box.append(element("p", "text-xs text-slate", "Tap a result to correct it. Makes and misses are saved to fine-tune the model."));
   }
   for (const rep of done.reps) {
-    const row = element("div", "flex min-h-12 items-center justify-between gap-2 border-t border-smoke pt-3 text-sm");
+    const row = element("div", "flex min-h-12 items-center justify-between gap-2 border-t border-line pt-3 text-sm");
     row.append(element("span", "font-semibold", `${rep.number}. ${rep.assessment?.fix.cue ?? "No score"}`));
     const right = element("div", "flex items-center gap-2");
     right.append(element("span", "tabular-nums", rep.assessment ? `${rep.assessment.make_probability}%` : ""));

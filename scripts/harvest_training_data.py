@@ -32,6 +32,11 @@ MAX_VIDEO_S = 20 * 60
 MIN_SHOT_VISIBILITY = 0.75
 MIN_HEIGHT = 0.30      # head to floor, as a share of frame height
 NOSE_TO_ANKLE = 0.87   # that span as a share of standing height
+MIN_ANKLE_VISIBILITY = 0.70
+# Adult proportions with room for perspective and a bent dip. Torso is shoulders to hips; leg is hip-knee-ankle.
+TORSO_OF_HEIGHT = (0.18, 0.45)
+LEG_OF_HEIGHT = (0.30, 0.70)
+LEG_OF_TORSO = (1.0, 2.4)
 MAX_STEP = 0.01        # camera shift (share of width) or zoom between samples
 MAX_DRIFT = 0.04       # total camera shift across one shot
 
@@ -108,6 +113,26 @@ def camera_motion(frames: list, person_boxes: list) -> str | None:
     return "camera drifted" if np.linalg.norm(total) > MAX_DRIFT else None
 
 
+def anatomy_problem(sequence, span: slice, height: float) -> str | None:
+    """Catch skeletons that are not a whole person: cropped close-ups, or joints strung across the background."""
+    import numpy as np
+
+    ankles = float(np.median(sequence.vis[span, 27:29], axis=0).min())
+    if ankles < MIN_ANKLE_VISIBILITY:
+        return f"an ankle is only {ankles:.2f} visible (need {MIN_ANKLE_VISIBILITY:.2f})"
+    points = sequence.image[span] * [sequence.aspect, 1.0]  # both axes in frame heights
+    torso = np.linalg.norm(points[:, [11, 12]].mean(1) - points[:, [23, 24]].mean(1), axis=-1)
+    bone = lambda a, b: np.linalg.norm(points[:, a] - points[:, b], axis=-1)
+    leg = (bone(23, 25) + bone(25, 27) + bone(24, 26) + bone(26, 28)) / 2
+    torso, leg = float(np.median(torso)), float(np.median(leg))
+    for name, value, (low, high) in (("torso to height", torso / height, TORSO_OF_HEIGHT),
+                                     ("leg to height", leg / height, LEG_OF_HEIGHT),
+                                     ("leg to torso", leg / max(torso, 1e-6), LEG_OF_TORSO)):
+        if not low <= value <= high:
+            return f"body proportions are not human: {name} is {value:.2f} (expected {low} to {high})"
+    return None
+
+
 def quality_problem(sequence, rep, visibility: float, frames: dict) -> str | None:
     """Why a detected shot is not good enough to learn from. frames: index -> picture."""
     import numpy as np
@@ -118,6 +143,9 @@ def quality_problem(sequence, rep, visibility: float, frames: dict) -> str | Non
     height = float(np.median(sequence.image[span, 27:29, 1].max(1) - sequence.image[span, 0, 1])) / NOSE_TO_ANKLE
     if height < MIN_HEIGHT:
         return f"shooter fills {height:.0%} of the frame height (need {MIN_HEIGHT:.0%})"
+    problem = anatomy_problem(sequence, span, height)
+    if problem:
+        return problem
     picked = sorted(frames)
     boxes = []
     for i in picked:
