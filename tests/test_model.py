@@ -46,7 +46,8 @@ def test_tracking_noise_is_about_seven_degrees():
     from app.geometry import joint_angle
     rng = np.random.default_rng(0)
     clean = trajectory(Shot())
-    errors = [joint_angle(*[n.world[:, j] for j in (12, 14, 16)]) - joint_angle(*[clean.world[:, j] for j in (12, 14, 16)])
+    elbow = lambda seq: joint_angle(*[seq.world[:, j] for j in (12, 14, 16)])
+    errors = [elbow(n) - elbow(clean)
               for n in (synthetic.add_tracking_noise(clean, "45", rng) for _ in range(40))]
     assert 4 < np.sqrt(np.mean(np.square(errors))) < 10
 
@@ -69,7 +70,8 @@ def test_learned_something_and_reports_it(ensemble):
     ({"twist": 45}, "45", {"alignment", "shoulder_release"}),
     ({"sway": 0.4}, "front", {"sway"}),
     ({"knee_lag": 0.42, "rise": 0.8}, "90", {"knee_lag"}),
-    ({"release_elevation": 120, "set_elevation": 116}, "45", {"trajectory_angle", "shoulder_release", "release_height"}),
+    ({"release_elevation": 120, "set_elevation": 116}, "45",
+     {"trajectory_angle", "shoulder_release", "release_height"}),
 ])
 def test_fix_names_the_flaw(ensemble, flaws, angle, fixes):
     std = baseline.load()

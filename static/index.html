@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#000000">
+  <meta name="theme-color" content="#0A0A0C">
   <title>The Perfect Shot</title>
   <link rel="stylesheet" href="app.css">
 </head>
@@ -31,22 +31,32 @@
       <button data-value="front">Front Hoop Base (Form Only)</button>
     </div>
     <p id="anglehint" class="text-sm text-slate"></p>
+    <p id="modelpill" class="model-pill hidden" role="status"></p>
   </section>
 
-  <section id="livepanel" class="card reveal flex flex-col gap-4">
+  <section id="livepanel" class="card glow-court reveal flex flex-col gap-4">
     <h2 class="hero text-2xl">Live practice</h2>
     <p class="text-sm text-slate">Stand the phone upright with the selfie camera facing you, tap Start Session, and walk back.</p>
     <h3 class="label">Target reps</h3>
     <div class="seg seg-wide" data-setting="target"><button data-value="10">10</button><button data-value="25">25</button><button data-value="50">50</button><button data-value="0">Open</button></div>
     <button id="start" class="primary">Start Session</button>
   </section>
-  <section id="summary" class="card reveal hidden flex-col gap-3"></section>
+  <section id="summary" class="card glow-duo reveal hidden flex-col gap-3"></section>
 
   <form id="form" class="card reveal flex flex-col gap-4">
     <h2 class="hero text-2xl">Review a video</h2>
     <p id="hint" class="text-sm text-slate"></p>
     <label class="label" for="file">Video from your phone</label>
     <input id="file" name="file" type="file" accept="video/*" class="field file:mr-3 file:rounded-full file:border-0 file:bg-cloud file:px-4 file:py-1 file:font-semibold file:text-ink">
+    <div id="lockpanel" class="hidden flex-col gap-2">
+      <p id="lockhint" class="text-sm text-slate" role="status"></p>
+      <div id="previewbox" class="relative overflow-hidden rounded-2xl bg-canvas">
+        <video id="preview" class="block max-h-[60vh] w-full touch-manipulation object-contain" muted playsinline preload="auto"></video>
+        <div id="lockring" class="lock-ring hidden"></div>
+      </div>
+      <input id="previewscrub" type="range" min="0" max="0" step="0.01" value="0" class="min-h-11 w-full accent-court" aria-label="Preview position">
+      <button id="lockclear" type="button" class="secondary hidden">Clear player lock</button>
+    </div>
     <div id="youtube" class="flex flex-col gap-2">
       <label class="label" for="url">Or a YouTube link</label>
       <input id="url" name="youtube_url" type="url" inputmode="url" placeholder="https://youtu.be/…" class="field">
@@ -62,13 +72,17 @@
 
   <section id="results" class="reveal hidden flex-col gap-4">
     <p id="message" class="card hidden font-semibold text-warn"></p>
-    <div id="scoreboard" class="card grid grid-cols-2 gap-3 text-center">
+    <div id="scoreboard" class="card glow-duo grid grid-cols-2 gap-3 text-center">
       <div><div id="make" class="stat"></div><div class="label">Make %</div><div id="spread" class="text-xs text-slate"></div></div>
       <div><div id="similarity" class="stat"></div><div class="label">Baseline similarity</div></div>
     </div>
+    <div id="videowait" class="card hidden items-center justify-center gap-3 py-12 text-center" role="status">
+      <span id="videospin" class="spinner"></span><span id="videowaittext" class="font-semibold"></span>
+    </div>
     <video id="video" class="w-full rounded-[28px] bg-ink" controls muted playsinline preload="auto"></video>
     <button id="play" class="secondary"></button>
-    <div id="fix" class="card flex flex-col gap-2"><h2 class="label" id="fixlabel"></h2><p id="fixtext" class="hero text-2xl"></p></div>
+    <div id="fix" class="card glow-court flex flex-col gap-2"><h2 class="label" id="fixlabel"></h2><p id="fixtext" class="hero text-2xl"></p></div>
+    <div id="outcomes" class="card hidden flex-col gap-3"></div>
     <div id="metrics" class="card flex flex-col gap-3"></div>
     <div id="replist" class="card hidden flex-col gap-2"></div>
     <ul id="rejected" class="px-2 text-sm text-slate"></ul>
@@ -82,7 +96,7 @@
     <canvas id="stage" class="h-full w-full touch-none bg-canvas object-cover"></canvas>
     <div id="banner" class="banner hidden" aria-live="assertive"></div>
     <div class="absolute inset-x-0 top-0 flex items-center justify-between gap-2 p-3" style="padding-top: max(0.75rem, env(safe-area-inset-top))">
-      <div class="glass flex min-h-14 min-w-0 items-center gap-2 rounded-full px-5">
+      <div class="glass rep-ring flex min-h-14 min-w-0 items-center gap-2 rounded-full px-5">
         <span id="livecount" class="hero text-3xl"></span><span class="text-slate">·</span><span id="livemakes" class="truncate text-sm font-semibold"></span>
       </div>
       <button id="stop" class="pill-button glass min-h-14 rounded-full px-6 text-lg font-semibold">Stop</button>

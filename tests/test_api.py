@@ -5,7 +5,7 @@ import imageio_ffmpeg
 import pytest
 from fastapi.testclient import TestClient
 
-from app import ingest, main, pipeline
+from app import ingest, main, pipeline, realdata, retrain
 from tests.synth import make_shots
 from app.events import detect
 
@@ -23,7 +23,7 @@ def clip(tmp_path_factory):
 def wait(job_id):
     for _ in range(600):
         state = client.get(f"/api/jobs/{job_id}").json()
-        if state["status"] in ("done", "error"):
+        if state["status"] == "error" or (state["status"] == "done" and state.get("video") != "rendering"):
             return state
         time.sleep(0.1)
     raise AssertionError("job did not finish")
@@ -66,6 +66,29 @@ def test_full_result_from_detected_reps(clip, tmp_path, monkeypatch, ensemble):
     assert "knee_lag" in result["reps"][0]["mechanics"] and result["reps"][0]["uncertainty"] >= 0
     assert result["reps"][0]["video_time"] == pytest.approx(2.15, abs=0.2)
     assert (tmp_path / "overlay.mp4").stat().st_size > 1000
+
+
+def test_analyse_label_and_retrain_through_the_app(clip, tmp_path, monkeypatch, ensemble):
+    """Results arrive with the video, labels are stored, and each change asks for a retrain."""
+    clean, reps, rejected = detect(make_shots(dips=(1.5, 5.0), release_elbow=140))
+    monkeypatch.setattr(ingest, "analyze_source", lambda *a, **k: (clip, None, None, clean, reps, rejected))
+    monkeypatch.setattr(main, "current_model", lambda: ensemble)
+    monkeypatch.setattr(realdata, "REAL_DIR", tmp_path)
+    runs = []
+    monkeypatch.setattr(retrain.model, "gated_train", lambda **k: runs.append(k) or (True, {}))
+    job = upload(clip).json()["job_id"]
+    state = wait(job)
+    assert state["video"] == "ready" and "shots" not in state and "source_key" not in state
+    assert state["result"]["reps"][0]["joints"]["elbow"] == "miss"
+    label = lambda rep, outcome: client.post("/api/label", json={"job_id": job, "rep": rep, "outcome": outcome})
+    assert label(0, "make").json() == {"saved": 1} and label(1, "miss").json() == {"saved": 2}
+    assert list(realdata.load(tmp_path)["outcomes"]) == ["make", "miss"] and len(runs) == 2
+    assert label(0, "skip").json() == {"saved": 1} and label(9, "make").status_code == 422
+
+
+@pytest.mark.parametrize("lock", ["1,2", "2,0,0", "a,b,c"])
+def test_bad_tap_is_refused(lock):
+    assert client.post("/api/analyze", data={"youtube_url": "https://youtu.be/x", "lock": lock}).status_code == 422
 
 
 @pytest.mark.parametrize("data,status", [

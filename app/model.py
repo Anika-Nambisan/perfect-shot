@@ -1,6 +1,8 @@
 """Ensemble of 1D-CNN + residual MLP networks that predicts make probability."""
 import copy
 import json
+import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +29,7 @@ MIN_GROUP_EVAL = 20     # and fewer than this cannot support a per-league score
 MAX_LEAGUE_BOOST = 3.0  # so a handful of shots from one league cannot dominate
 BRIER_TOLERANCE = 0.005 # training noise allowed before a new model counts as worse
 RATIO_KEYS = ("elbow_release", "knee_dip", "release_height", "dip_to_release")  # independent of body size
+_DEFAULT = object()     # "use MODEL_PATH / CACHE_DIR as they are now"; None already means "do not write"
 
 
 class ShotNet(nn.Module):
@@ -235,9 +238,11 @@ def _temperature(logits: torch.Tensor, y: torch.Tensor) -> float:
 
 
 def train(baseline=None, real: dict | None = None, use_real: bool = True, samples: int = 16000, epochs: int = 25,
-          seed: int = 7, path: Path | None = MODEL_PATH, compare: bool = True,
-          cache_dir: Path | None = CACHE_DIR, installed: "Ensemble | None" = None) -> Ensemble:
+          seed: int = 7, path: Path | None = _DEFAULT, compare: bool = True,
+          cache_dir: Path | None = _DEFAULT, installed: "Ensemble | None" = None) -> Ensemble:
     """Pre-train on simulated shots, evaluate, then fine-tune on any real ones."""
+    path = MODEL_PATH if path is _DEFAULT else path
+    cache_dir = CACHE_DIR if cache_dir is _DEFAULT else cache_dir
     baseline = baseline or baselines.load()
     if real is None and use_real:
         real = realdata.load()
@@ -303,18 +308,36 @@ def train(baseline=None, real: dict | None = None, use_real: bool = True, sample
     return ensemble
 
 
-def save(ensemble: Ensemble, path: Path = MODEL_PATH) -> None:
+def _write_atomic(path: Path, write) -> None:
+    """Readers see the old file or the new one, never half of one, even with two writers."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".tmp")
-    torch.save({"version": VERSION, "members": [m.state_dict() for m in ensemble.members], "stats": ensemble.stats,
-                "temperature": ensemble.temperature, "info": ensemble.info,
-                "references": {a: (f, torch.from_numpy(s)) for a, (f, s) in ensemble.references.items()}}, temp)
-    temp.replace(path)
-    (path.parent / REPORT_NAME).write_text(json.dumps(ensemble.report, indent=2) + "\n")
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    os.close(handle)
+    temp = Path(name)
+    try:
+        write(temp)
+        temp.chmod(0o644)  # mkstemp makes files private
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
-def load(path: Path = MODEL_PATH) -> Ensemble | None:
+def _write_report(path: Path, report: dict) -> None:
+    _write_atomic(path, lambda temp: temp.write_text(json.dumps(report, indent=2) + "\n"))
+
+
+def save(ensemble: Ensemble, path: Path | None = None) -> None:
+    path = path or MODEL_PATH
+    data = {"version": VERSION, "members": [m.state_dict() for m in ensemble.members], "stats": ensemble.stats,
+            "temperature": ensemble.temperature, "info": ensemble.info,
+            "references": {a: (f, torch.from_numpy(s)) for a, (f, s) in ensemble.references.items()}}
+    _write_atomic(path, lambda temp: torch.save(data, temp))
+    _write_report(path.parent / REPORT_NAME, ensemble.report)
+
+
+def load(path: Path | None = None) -> Ensemble | None:
     """The installed model, or None if there is none from this version of the code."""
+    path = path or MODEL_PATH
     if not path.exists():
         return None
     saved = torch.load(path, weights_only=True)
@@ -341,8 +364,9 @@ def brier_problems(report: dict) -> list[str]:
     return problems
 
 
-def gated_train(path: Path = MODEL_PATH, force: bool = False, **options) -> tuple[bool, dict]:
+def gated_train(path: Path | None = None, force: bool = False, **options) -> tuple[bool, dict]:
     """Retrain, but keep the installed model if Brier score degrades. Returns (accepted, report)."""
+    path = path or MODEL_PATH
     installed = load(path)
     candidate = train(path=None, installed=installed, **options)
     report = candidate.report
@@ -358,9 +382,10 @@ def gated_train(path: Path = MODEL_PATH, force: bool = False, **options) -> tupl
         current = json.loads(report_path.read_text()) if report_path.exists() else {}
         current.update(gate={**report["gate"], "rejected_scores": report["synthetic_test"]["ensemble"]},
                        groups=report.get("groups"))
-        report_path.write_text(json.dumps(current, indent=2) + "\n")
+        _write_report(report_path, current)
     return accepted, report
 
 
-def load_or_train(path: Path = MODEL_PATH) -> Ensemble:
+def load_or_train(path: Path | None = None) -> Ensemble:
+    path = path or MODEL_PATH
     return load(path) or train(path=path)

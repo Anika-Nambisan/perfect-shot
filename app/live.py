@@ -4,11 +4,11 @@ import threading
 from collections import OrderedDict
 
 import numpy as np
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
 
 from . import baseline as baselines
-from . import coach, realdata
+from . import coach, realdata, retrain, status
 from .baseline import ANGLES
 from .events import Rep
 from .metrics import rep_metrics
@@ -91,10 +91,10 @@ def build_router(get_model) -> APIRouter:
             session["reps"].append({"shot": (features, motion), "assessment": assessment, "result": None})
             rep_id = len(session["reps"]) - 1
             recurring = coach.recurring_flaw([r["assessment"] for r in session["reps"]])
-        return {"rep_id": rep_id, "recurring": recurring, **assessment}
+        return {"rep_id": rep_id, "recurring": recurring, "joints": status.joint_status(assessment), **assessment}
 
     @router.post("/rep-result")
-    def rep_result(outcome: Outcome):
+    def rep_result(outcome: Outcome, background_tasks: BackgroundTasks):
         """Record a make or miss (90 degree side view only). 'unknown' takes it back out."""
         if outcome.result not in ("make", "miss", "unknown"):
             raise HTTPException(422, "Result must be make, miss or unknown")
@@ -104,6 +104,8 @@ def build_router(get_model) -> APIRouter:
                 raise HTTPException(404, "Unknown shot")
             if session["angle"] != "90":
                 raise HTTPException(409, "Makes are only tracked from the 90 degree side view")
+            if not retrain.enabled():  # public servers keep no training data
+                return {"saved": 0}
             session["reps"][outcome.rep_id]["result"] = None if outcome.result == "unknown" else outcome.result
             judged = [r for r in session["reps"] if r["result"]]
             key = f"live:{outcome.session_id}"
@@ -111,6 +113,7 @@ def build_router(get_model) -> APIRouter:
                 realdata.save(key, [r["result"] for r in judged], "90", [r["shot"] for r in judged])
             else:
                 realdata.remove(key)
+            retrain.schedule(background_tasks)
         return {"saved": len(judged)}
 
     return router

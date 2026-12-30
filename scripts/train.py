@@ -2,21 +2,73 @@
 """Train on simulated shots, fine-tune on data/real_shots/, and write models/eval_report.json.
 
 The installed model is kept if the new one has a worse Brier score. --force installs it anyway.
+
+--smoke-test is a quick end-to-end check for CI on a tiny simulated set. It writes to a temporary
+directory (or --out) and never touches models/ or data/. The model it makes is not worth using.
 """
 import argparse
 import json
 import sys
+import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
-from app import model  # noqa: E402
+from app import model, realdata, synthetic  # noqa: E402
+
+
+def smoke_test(out: Path) -> list[str]:
+    """Train, export and reload in `out`. Returns what went wrong (empty if nothing)."""
+    path, report_path = out / "shot_model.pt", out / model.REPORT_NAME
+    out.mkdir(parents=True, exist_ok=True)
+    for stale in (path, report_path):  # so a leftover cannot pass for this run's output
+        stale.unlink(missing_ok=True)
+    shot = synthetic.measure(synthetic.trajectory(synthetic.Shot(), angle="45"))
+    for clip, label in (("smoke-a", "make"), ("smoke-b", "miss")):  # exercises fine-tuning too
+        realdata.save(clip, [label] * 4, "45", [shot] * 4, out / "real_shots")
+
+    model.gated_train(path=path, real=realdata.load(out / "real_shots"), samples=800, epochs=2,
+                      compare=False, cache_dir=out)
+
+    problems = [f"{p.name} was not written" for p in (path, report_path) if not p.is_file()]
+    if problems:
+        return problems
+    loaded = model.load(path)
+    if loaded is None:
+        return [f"{path.name} could not be loaded back"]
+    probability, _ = loaded.predict(*shot, "45")
+    if not 0 <= probability <= 1:
+        problems.append(f"the reloaded model predicts {probability}")
+    if "synthetic_test" not in json.loads(report_path.read_text()):
+        problems.append(f"{report_path.name} has no test scores")
+    return problems
+
+
+def run_smoke_test(out: Path | None) -> int:
+    if out is None:
+        with tempfile.TemporaryDirectory(prefix="smoke-") as folder:
+            problems = smoke_test(Path(folder))
+    else:
+        problems = smoke_test(out)
+    print("Smoke test FAILED: " + "; ".join(problems) if problems else "Smoke test passed")
+    return 1 if problems else 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--force", action="store_true")
-    accepted, report = model.gated_train(force=parser.parse_args().force)
+    parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--out", type=Path, help="where --smoke-test writes (default: a temporary directory)")
+    args = parser.parse_args()
+    if args.out and not args.smoke_test:
+        parser.error("--out only applies to --smoke-test")
+    if args.smoke_test:
+        if args.out and any(args.out.resolve().is_relative_to(ROOT / name) for name in ("models", "data")):
+            parser.error("--out must be outside models/ and data/")
+        return run_smoke_test(args.out)
+
+    accepted, report = model.gated_train(force=args.force)
     print(json.dumps(report, indent=2))
     print(f"Saved {model.MODEL_PATH}" if accepted else "NOT saved: " + "; ".join(report["gate"]["problems"]))
     return 0 if accepted else 3

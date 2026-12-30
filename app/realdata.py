@@ -19,17 +19,22 @@ def _path(source_key: str, folder: Path) -> Path:
     return folder / f"{hashlib.sha1(source_key.encode()).hexdigest()[:16]}.npz"
 
 
-def remove(source_key: str, folder: Path = REAL_DIR) -> None:
+# `folder=None` means REAL_DIR as it is at call time, so it can be redirected (tests).
+
+
+def remove(source_key: str, folder: Path | None = None) -> None:
+    folder = folder or REAL_DIR
     _path(source_key, folder).unlink(missing_ok=True)
 
 
 def save(source_key: str, labels: list[str], angle: str, shots: list[tuple[dict, np.ndarray]],
-         folder: Path = REAL_DIR, player: str = "user", league: str = "user") -> Path:
+         folder: Path | None = None, player: str = "user", league: str = "user") -> Path:
     """shots: (features, sequence) per rep. Saving the same source again replaces it."""
     if len(labels) != len(shots) or not shots or set(labels) - set(RESULTS):
         raise ValueError("Each shot needs a 'make', 'miss' or 'benchmark' label")
     if league not in LEAGUES:
         raise ValueError(f"League must be one of {LEAGUES}")
+    folder = folder or REAL_DIR
     folder.mkdir(parents=True, exist_ok=True)
     path = _path(source_key, folder)
     temp = path.with_suffix(".tmp.npz")
@@ -47,13 +52,17 @@ def save(source_key: str, labels: list[str], angle: str, shots: list[tuple[dict,
     return path
 
 
-def load(folder: Path = REAL_DIR) -> dict | None:
+def load(folder: Path | None = None) -> dict | None:
     """All real shots, with `source` marking which clip each came from."""
+    folder = folder or REAL_DIR
     files = sorted(p for p in folder.glob("*.npz") if not p.name.endswith(".tmp.npz")) if folder.exists() else []
     parts = []
     for number, path in enumerate(files):
-        with np.load(path) as saved:
-            part = dict(saved)
+        try:
+            with np.load(path) as saved:
+                part = dict(saved)
+        except FileNotFoundError:  # a label was taken back while we were reading
+            continue
         if "leagues" not in part:  # saved before shots were tagged
             count = len(part["made"])
             part.update(players=np.full(count, "user"), leagues=np.full(count, "user"),

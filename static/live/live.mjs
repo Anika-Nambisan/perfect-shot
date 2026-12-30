@@ -1,27 +1,36 @@
 // Hands-free rep counting from the selfie camera.
 import { element, request, say, settings } from "../settings.mjs";
+import { toNormalised } from "../tap.mjs";
 import { RepDetector } from "./detector.mjs";
 import { findBall, MakeJudge, WINDOW_S } from "./rim.mjs";
+import { feedReps, ShooterLock } from "./tracker.mjs";
 
 const VISION = "/vendor/tasks-vision";
 const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [24, 26], [26, 28]];
 const FLASH_MS = 2600, LEAVE_MS = 300;
+// Tracking three people costs about 3x as much as one, so only do it while others are in view.
+const PEOPLE_CHECK_MS = 1000, CROWD_HOLD_MS = 3000;
+const COLOURS = { good: "#30D158", drift: "#FFD60A", miss: "#FF453A" };
+const ARM = { right: [[12, 14], [14, 16]], left: [[11, 13], [13, 15]] };
+const JOINT_COLOUR_MS = 4000; // how long the skeleton shows how the last shot went
 const $ = (id) => document.getElementById(id);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-let landmarker = null;
+let landmarkers = null; // {solo, crowd}
 let session = null; // everything about the session in progress
 
 async function loadPose() {
-  if (landmarker) return landmarker;
+  if (landmarkers) return;
   const vision = await import(`${VISION}/vision_bundle.mjs`);
   const files = await vision.FilesetResolver.forVisionTasks(`${VISION}/wasm`);
-  const options = (delegate) => ({
-    baseOptions: { modelAssetPath: "/models/pose.task", delegate }, runningMode: "VIDEO", numPoses: 1,
-  });
-  try { landmarker = await vision.PoseLandmarker.createFromOptions(files, options("GPU")); }
-  catch { landmarker = await vision.PoseLandmarker.createFromOptions(files, options("CPU")); }
-  return landmarker;
+  const create = async (numPoses) => {
+    const options = (delegate) => ({
+      baseOptions: { modelAssetPath: "/models/pose.task", delegate }, runningMode: "VIDEO", numPoses,
+    });
+    try { return await vision.PoseLandmarker.createFromOptions(files, options("GPU")); }
+    catch { return vision.PoseLandmarker.createFromOptions(files, options("CPU")); }
+  };
+  landmarkers = { solo: await create(1), crowd: await create(3) };
 }
 
 async function openCamera(video, current) {
@@ -115,20 +124,31 @@ const colourFor = (score) => (score >= 85 ? "green" : score >= 65 ? "amber" : "r
 const STATUS = { green: "Great form", amber: "Adjust", red: "Fix this" };
 
 // ---- drawing: mirrored, like a selfie ----------------------------------------------------------
-function draw(video, pose) {
+// Orange shooting arm, neutral elsewhere; for a few seconds after a shot, coloured by how each part did.
+function boneColour(a, b) {
+  const shooting = ARM[session.hand].some(([x, y]) => x === a && y === b);
+  const joints = session.joints && performance.now() < session.jointsUntil ? session.joints : null;
+  if (joints) {
+    if (shooting) return COLOURS[joints.elbow === "good" ? joints.arm : joints.elbow];
+    if (a >= 23) return COLOURS[joints.knee];
+    if ((a === 11 && (b === 12 || b === 23)) || (a === 12 && b === 24)) return COLOURS[joints.trunk];
+  }
+  return shooting ? "#FF6B00" : "#f5f5f7";
+}
+
+function draw(video, points) {
   const canvas = $("stage");
   if (canvas.width !== video.videoWidth) [canvas.width, canvas.height] = [video.videoWidth, video.videoHeight];
   const ctx = canvas.getContext("2d");
   const { width, height } = canvas;
   ctx.setTransform(-1, 0, 0, 1, width, 0);
   ctx.drawImage(video, 0, 0, width, height);
-  const points = pose?.landmarks?.[0];
   if (points) {
     ctx.lineCap = "round";
     ctx.lineWidth = Math.max(width / 130, 3);
-    ctx.strokeStyle = "#4ade80";
     for (const [a, b] of BONES) {
       if (Math.min(points[a].visibility, points[b].visibility) < 0.5) continue;
+      ctx.strokeStyle = boneColour(a, b);
       ctx.beginPath();
       ctx.moveTo(points[a].x * width, points[a].y * height);
       ctx.lineTo(points[b].x * width, points[b].y * height);
@@ -145,6 +165,26 @@ function draw(video, pose) {
     ctx.stroke();
   }
   ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (session.tap && performance.now() < session.tap.until) { // where the last tap landed
+    ctx.strokeStyle = "#FF6B00";
+    ctx.lineWidth = Math.max(width / 100, 4);
+    ctx.beginPath();
+    ctx.arc((1 - session.tap.x) * width, session.tap.y * height, width / 18, 0, 2 * Math.PI);
+    ctx.stroke();
+  }
+}
+
+// Tap yourself to make sure the app follows you and not someone else in view.
+function tapToLock(event) {
+  const canvas = $("stage");
+  if (!session || session.settingRim) return;
+  const box = canvas.getBoundingClientRect();
+  const point = toNormalised(event.clientX - box.left, event.clientY - box.top, box.width, box.height,
+    canvas.width, canvas.height, { fit: getComputedStyle(canvas).objectFit, mirrored: true });
+  if (!point) return;
+  session.lockOn.tap(point.x, point.y);
+  session.crowdUntil = performance.now() + CROWD_HOLD_MS; // the tapped person may be one of several
+  session.tap = { ...point, until: performance.now() + 1200 };
 }
 
 // Two taps on the rim's edges, converted from the mirrored screen back to camera pixels.
@@ -237,6 +277,8 @@ async function handle(event) {
       frames: event.frames, dip: event.dip, set_point: event.set_point, release: event.release,
     }));
     rep.id = scored.rep_id;
+    current.joints = scored.joints;
+    current.jointsUntil = performance.now() + JOINT_COLOUR_MS;
     rep.assessment = scored;
     current.recurring = scored.recurring;
     if (rep.result) sendResult(rep);
@@ -262,31 +304,31 @@ function loop() {
     session.lastVideoTime = video.currentTime;
     const now = performance.now();
     let pose;
-    try { pose = landmarker.detectForVideo(video, now); }
+    const look = now < session.crowdUntil || now >= session.checkAt;
+    try { pose = landmarkers[look ? "crowd" : "solo"].detectForVideo(video, now); }
     catch (error) {
       console.warn(error.message);
       stopCamera();
       failed(new Error("Pose tracking stopped unexpectedly. Try again."));
       return;
     }
+    if (look) {
+      session.checkAt = now + PEOPLE_CHECK_MS;
+      if (pose.landmarks.length > 1) session.crowdUntil = now + CROWD_HOLD_MS;
+    }
     session.aspect = video.videoWidth / video.videoHeight;
+    session.lockOn.aspect = session.aspect;
+    const people = (pose.landmarks ?? []).map((landmarks, i) => ({ landmarks, worldLandmarks: pose.worldLandmarks[i] }));
+    const counting = session.tracking && !session.done;
+    if (!counting) session.detectors.clear();
+    const event = feedReps(session.detectors, session.lockOn, people, now / 1000, () => new RepDetector(session.hand));
+    const chosen = people[session.lockOn.found.find(({ track }) => track.id === session.lockOn.trackId)?.index];
     watchRim(video, now / 1000);
-    draw(video, pose);
+    draw(video, chosen?.landmarks);
     session.seen.push(now);
     while (now - session.seen[0] > 2000) session.seen.shift();
     if (session.seen.length > 1) $("livefps").textContent = `${Math.round((session.seen.length - 1) / ((now - session.seen[0]) / 1000))} fps`;
-    if (session.tracking && !session.done) {
-      const world = pose.worldLandmarks?.[0], image = pose.landmarks?.[0];
-      const zeros = (n) => Array.from({ length: 33 }, () => Array(n).fill(0));
-      const event = session.detector.push({
-        t: now / 1000,
-        valid: Boolean(world),
-        world: world ? world.map((p) => [p.x, p.y, p.z]) : zeros(3),
-        image: image ? image.map((p) => [p.x, p.y]) : zeros(2),
-        vis: world ? world.map((p) => p.visibility ?? 0) : Array(33).fill(0),
-      });
-      if (event) handle(event);
-    }
+    if (counting && event) handle(event);
   }
   requestAnimationFrame(loop);
 }
@@ -297,7 +339,8 @@ async function start() {
     id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(""),
     hand: settings.hand, angle: settings.angle, target: settings.target,
     reps: [], judges: [], rim: null, tracking: false, done: false, recurring: null,
-    detector: new RepDetector(settings.hand), seen: [],
+    detectors: new Map(), seen: [], checkAt: 0, crowdUntil: 0,
+    lockOn: new ShooterLock(settings.hand),
   };
   $("livefps").textContent = "";
   $("stage").classList.toggle("object-contain", current.angle === "90"); // the rim may sit near the edge
@@ -324,7 +367,9 @@ async function start() {
     if (session !== current) return;
     loading("");
     if (current.angle === "90") {
+      current.settingRim = true;
       current.rim = await markRim();
+      current.settingRim = false;
       if (session !== current) return;
     }
     say("Step back. Ready");
@@ -431,6 +476,7 @@ function summary(done, words) {
 }
 
 $("start").addEventListener("click", start);
+$("stage").addEventListener("pointerdown", tapToLock);
 $("stop").addEventListener("click", () => (session ? finish(false) : close()));
 $("back").addEventListener("click", close);
 $("retry").addEventListener("click", start);

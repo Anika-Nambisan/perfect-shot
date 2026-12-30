@@ -80,18 +80,24 @@ def download_youtube(url: str, folder: Path, start: float | None, end: float | N
     return fetch(url, folder, start, end)
 
 
-def analyze_source(source: str, workdir: Path, hand="right", start=None, end=None, slowmo=1.0, progress=None):
-    """Returns (video_path, offset_start, offset_end, smoothed_sequence, reps, rejected)."""
+def analyze_source(source: str, workdir: Path, hand="right", start=None, end=None, slowmo=1.0, progress=None,
+                   lock=None):
+    """Returns (video_path, offset_start, offset_end, smoothed_sequence, reps, rejected).
+
+    lock: optional (x, y, t) tap on the shooter; t is in seconds of the source video.
+    """
     start, end = parse_time(start), parse_time(end)
     if start is not None and end is not None and end <= start:
         raise ValueError("end must be after start")
     if source.startswith(("http://", "https://")):
         video = download_youtube(source, workdir, start, end)
+        if lock is not None:
+            lock = (lock[0], lock[1], lock[2] - (start or 0.0))  # the download starts at `start`
         start = end = None  # the download is already cut to the section
     else:
         video = Path(source)
         if not video.is_file():
             raise ValueError(f"No such file: {source}")
-    sequence = extract_pose(video, start, end, slowmo, progress)
+    sequence = extract_pose(video, start, end, slowmo, progress, hand=hand, lock=lock)
     clean, reps, rejected = detect(sequence, hand)
     return video, start, end, clean, reps, rejected

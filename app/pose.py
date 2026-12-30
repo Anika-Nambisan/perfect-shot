@@ -1,4 +1,15 @@
-"""Video -> time-stamped 3D pose sequence using MediaPipe Pose Landmarker."""
+"""Video -> time-stamped 3D pose sequence of the shooter, using MediaPipe Pose Landmarker.
+
+First a sparse look for up to three people (who is shooting, and where), then every frame is
+tracked for one person. Frames where the tracker is not on the shooter are redone on a crop
+around them. Both passes are split across processes. A tap on the shooter instead follows that
+person on a crop, forwards and backwards from the tapped frame.
+"""
+import multiprocessing
+import os
+import threading
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -8,8 +19,20 @@ import numpy as np
 from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision
 
+from . import tracking
+
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "pose_landmarker_full.task"
 MAX_SIDE = 960
+MAX_HEIGHT = 540
+MAX_FPS = 30.0
+SCOUT_FPS = 3.0
+MIN_PARALLEL_FRAMES = 90   # shorter clips are not worth handing to other processes
+WARMUP = 10                # frames each process tracks before its own stretch, to settle
+STEADY_SHARE = 0.8         # the sparse look must see someone this often before the clip is split up
+OVERLAP = 5                # frames two neighbouring stretches both report, to check they agree
+JUMP = 2.5                 # torso lengths apart on the same frame that means different people
+TAP_ZOOMS = (0.18, 0.3, 1.0)  # half-height of the looks around a tap, in frame heights
+TAP_ROOM = 1.6             # extra space around a tapped (usually small) player
 MAX_SECONDS = 600.0
 
 
@@ -23,19 +46,25 @@ class PoseSequence:
     aspect: float = 1.0  # frame width / height, to measure distances in the image
 
 
-def read_frames(path, start: float | None = None, end: float | None = None):
-    """Yield (seconds_in_video, bgr_frame) between start and end."""
+def read_frames(path, start: float | None = None, end: float | None = None,
+                max_height: int | None = MAX_HEIGHT, wanted=None):
+    """Yield (seconds_in_video, bgr_frame) between start and end, at most MAX_FPS of them a second.
+
+    Frames are shrunk to max_height (None only limits the longer side to MAX_SIDE). Which frames come out depends
+    only on the file and the range, so index i is the same picture for every caller. wanted(i)
+    false skips the work of converting frame i and yields None in its place.
+    """
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
         raise ValueError(f"Could not open video: {path}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     begin = start or 0.0
     last = -1.0
-    index = 0
+    due = -np.inf
+    index = kept = 0
     try:
         while True:
-            ok, frame = cap.read()
-            if not ok:
+            if not cap.grab():
                 break
             t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
             if t <= last:  # some containers report no or repeated timestamps
@@ -47,50 +76,358 @@ def read_frames(path, start: float | None = None, end: float | None = None):
                 break
             if t - begin > MAX_SECONDS:
                 raise ValueError(f"Clip is longer than {MAX_SECONDS / 60:.0f} minutes; pass start/end.")
-            scale = MAX_SIDE / max(frame.shape[:2])
-            if scale < 1:
-                frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            if t < due - 0.004:
+                continue
+            due = max(due + 1.0 / MAX_FPS, t + 0.5 / MAX_FPS) if kept else t + 1.0 / MAX_FPS
+            frame = None
+            if wanted is None or wanted(kept):
+                ok, frame = cap.retrieve()
+                if not ok:
+                    break
+                if max_height:
+                    scale = min(max_height / frame.shape[0], MAX_SIDE / max(frame.shape[:2]))
+                else:
+                    scale = MAX_SIDE / max(frame.shape[:2])
+                if scale < 1:
+                    frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            kept += 1
             yield t, frame
     finally:
         cap.release()
 
 
-def extract_pose(path, start=None, end=None, slowmo: float = 1.0, progress=None) -> PoseSequence:
-    """slowmo: playback slowdown of the source (4 means 4x slow motion)."""
+# ---- detection, in this process or a worker --------------------------------------------------------
+
+def _landmarker(people: int, video: bool):
+    return vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
+        base_options=mp_tasks.BaseOptions(model_asset_path=str(MODEL_PATH)),
+        running_mode=vision.RunningMode.VIDEO if video else vision.RunningMode.IMAGE,
+        num_poses=people))
+
+
+def _cut(frame: np.ndarray, window):
+    """The pixels inside a normalised window, and the window those pixels really cover."""
+    height, width = frame.shape[:2]
+    if window is None:
+        return frame, (0.0, 0.0, 1.0, 1.0)
+    x0, y0 = int(window[0] * width), int(window[1] * height)
+    x1, y1 = max(int(np.ceil(window[2] * width)), x0 + 16), max(int(np.ceil(window[3] * height)), y0 + 16)
+    part = frame[y0:y1, x0:x1]
+    return part, (x0 / width, y0 / height, (x0 + part.shape[1]) / width, (y0 + part.shape[0]) / height)
+
+
+def _mp_image(frame: np.ndarray):
+    return mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+
+def _poses(result, window) -> list:
+    """[(world, image, visibility)] with image points mapped back to the full frame."""
+    x0, y0, x1, y1 = window
+    return [(np.array([[p.x, p.y, p.z] for p in world]),
+             np.array([[x0 + p.x * (x1 - x0), y0 + p.y * (y1 - y0)] for p in image]),
+             np.array([p.visibility for p in world]))
+            for world, image in zip(result.pose_world_landmarks, result.pose_landmarks)]
+
+
+def _scout(task: dict) -> dict:
+    """Every step-th frame (this worker's share): everyone in it, as tracking.Person."""
+    step, part, parts = task["step"], task["part"], task["parts"]
+    mine = lambda i: i % step == 0 and (i // step) % parts == part
+    samples, times, aspect = [], [], 1.0
+    with _landmarker(3, video=False) as landmarker:
+        for i, (t, frame) in enumerate(read_frames(task["path"], task["start"], task["end"], wanted=mine)):
+            times.append(t)
+            if frame is None:
+                continue
+            aspect = frame.shape[1] / frame.shape[0]
+            people = [tracking.person(image, vis, task["hand"], aspect)
+                      for _, image, vis in _poses(landmarker.detect(_mp_image(frame)), (0.0, 0.0, 1.0, 1.0))]
+            samples.append((i, t, tracking.dedupe(people, aspect)))
+    return {"samples": samples, "times": times, "aspect": aspect}
+
+
+def _nearest(poses: list, where, aspect: float):
+    """The detected body that is where the shooter should be, or None."""
+    (_, y0, _, y1), hip, torso = where
+    reach = max(0.35 * (y1 - y0), torso)
+    scored = [(tracking.distance(image[list(tracking.HIPS)].mean(0), hip, aspect), k)
+              for k, (_, image, _) in enumerate(poses)]
+    return poses[min(scored)[1]] if scored and min(scored)[0] <= reach else None
+
+
+def _whereabouts(pose, aspect: float) -> tuple:
+    """(box, hip, torso) of a tracked pose, to look for it in the next frame."""
+    p = tracking.person(pose[1], pose[2], "right", aspect)
+    return p.box, p.hip, p.torso
+
+
+class _Tracker:
+    """A single-person video tracker with its own clock."""
+
+    def __init__(self):
+        self.landmarker, self.clock = _landmarker(1, video=True), -1
+
+    def __call__(self, frame: np.ndarray, t: float, window) -> list:
+        crop, window = _cut(frame, window)
+        self.clock = max(int(t * 1000), self.clock + 1)
+        return _poses(self.landmarker.detect_for_video(_mp_image(crop), self.clock), window)
+
+
+def _follow(task: dict, progress=None) -> list:
+    """Track one person through frames [first, last). Returns [(t, pose or None)].
+
+    MediaPipe follows whoever it finds on the whole frame, and only frames that are not on the
+    planned shooter are redone on a crop around them. The result also covers the OVERLAP frames
+    before `first`, so the caller can check that two stretches follow the same person.
+    """
+    first, last, plan = task["first"], task["last"], task["plan"]
+    report_from = max(first - OVERLAP, 0)
+    begin = max(report_from - WARMUP, 0)
+    needed = lambda i: i >= begin and (last is None or i < last)
+    out, spare, rescue = [], None, None
+    main = _Tracker()
+    frames = read_frames(task["path"], task["start"], task["end"], None, needed)
+    try:
+        for i, (t, frame) in enumerate(frames):
+            if last is not None and i >= last:
+                break
+            if frame is None:
+                continue
+            aspect = frame.shape[1] / frame.shape[0]
+            where = plan["where"][min(i, len(plan["where"]) - 1)] if plan else None
+            poses = main(frame, t, None)
+            found = poses[0] if poses else None
+            if where and (found is None or _nearest([found], where, aspect) is None):
+                window = plan["windows"][min(i, len(plan["windows"]) - 1)]
+                rescue = rescue or _Tracker()
+                found = _nearest(rescue(frame, t, window), where, aspect)
+                if found is None:  # several people in the crop: pick the one in the right place
+                    spare = spare or _landmarker(3, video=False)
+                    crop, covered = _cut(frame, window)
+                    found = _nearest(_poses(spare.detect(_mp_image(crop)), covered), where, aspect)
+            if i >= report_from:
+                out.append((t, found))
+                if progress and len(out) % 15 == 0:
+                    progress(len(out))
+    finally:
+        frames.close()
+        for item in (main, rescue):
+            if item:
+                item.landmarker.close()
+        if spare:
+            spare.close()
+    return out
+
+
+# ---- following a tapped player ---------------------------------------------------------------------
+
+def _tapped_pose(frame: np.ndarray, tap, hand: str, detector):
+    """The pose under the tap, looking closely first so that a small, far-off player is found."""
+    aspect = frame.shape[1] / frame.shape[0]
+    x, y = tap[0], tap[1]
+    for half in TAP_ZOOMS:
+        crop, window = _cut(frame, (max(x - half / aspect, 0.0), max(y - half, 0.0),
+                                    min(x + half / aspect, 1.0), min(y + half, 1.0)))
+        poses = _poses(detector.detect(_mp_image(crop)), window)
+        k = tracking.under_tap([tracking.person(image, vis, hand, aspect) for _, image, vis in poses], x, y, aspect)
+        if k >= 0:
+            return poses[k]
+    return None
+
+
+def _walk(frames, where, detector) -> list:
+    """Follow one person through (t, frame) pairs, in the order given, on a crop that moves with them."""
+    tracker, window, out, lost = _Tracker(), None, [], 0
+    try:
+        for clock, (t, frame) in enumerate(frames):
+            aspect = frame.shape[1] / frame.shape[0]
+            room = TAP_ROOM * (1 + min(lost, 30) / 15)  # search wider the longer they have been gone
+            window = tracking.follow_window(where[0], aspect, None if lost else window, room=room)
+            found = _nearest(tracker(frame, clock / MAX_FPS, window), where, aspect)
+            if found is None:
+                crop, covered = _cut(frame, window)
+                found = _nearest(_poses(detector.detect(_mp_image(crop)), covered), where, aspect)
+            lost = 0 if found is not None else lost + 1
+            if found is not None:
+                where = _whereabouts(found, aspect)
+            out.append((t, found))
+    finally:
+        tracker.landmarker.close()
+    return out
+
+
+def _follow_tap(path, start, end, tap, hand: str, progress=None) -> tuple[list, float]:
+    """([(t, pose or None)] for every frame, aspect), following whoever is under tap = (x, y, t)."""
+    before, after, where, aspect = [], [], None, 1.0
+    with _landmarker(3, video=False) as detector:
+        def later(frames):
+            for count, (t, frame) in enumerate(frames, 1):
+                if progress and count % 15 == 0:
+                    progress(len(before) + count)
+                yield t, frame
+
+        frames = read_frames(path, start, end, None)
+        for t, frame in frames:
+            aspect = frame.shape[1] / frame.shape[0]
+            found = _tapped_pose(frame, tap, hand, detector) if tap[2] - 0.02 <= t <= tap[2] + 1.0 else None
+            if found is not None:
+                where = _whereabouts(found, aspect)
+                after = [(t, found)]
+                break
+            # kept compressed until we know who to look for, then walked backwards
+            before.append((t, cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 95])[1]))
+            if t > tap[2] + 1.0:
+                break
+        if where is None:
+            raise ValueError("No player found where you tapped. Tap on the shooter and try again.")
+        after += _walk(later(frames), where, detector)
+        back = _walk(((t, cv2.imdecode(data, cv2.IMREAD_COLOR)) for t, data in reversed(before)), where, detector)
+    return back[::-1] + after, aspect
+
+
+# ---- the process pool ------------------------------------------------------------------------------
+
+_pool = None
+_pool_lock = threading.Lock()
+
+
+def workers() -> int:
+    if multiprocessing.parent_process() is not None:
+        return 1  # never nest pools
+    return max(int(os.environ.get("PERFECT_SHOT_WORKERS") or min(os.cpu_count() or 1, 6)), 1)
+
+
+def _executor() -> ProcessPoolExecutor:
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            # spawn: forking a process that holds MediaPipe or server threads can deadlock
+            _pool = ProcessPoolExecutor(workers(), mp_context=multiprocessing.get_context("spawn"),
+                                        initializer=cv2.setNumThreads, initargs=(1,))
+        return _pool
+
+
+def warm() -> None:
+    """Start the worker processes now, so the first video does not wait for them."""
+    if workers() > 1:
+        for _ in range(workers()):
+            _executor().submit(os.getpid)
+
+
+def _run(function, tasks: list, done=lambda result: None) -> list:
+    """function(task) for each task, in the pool when there are several. Results keep their order."""
+    global _pool
+    if len(tasks) > 1:
+        try:
+            futures = {_executor().submit(function, task): k for k, task in enumerate(tasks)}
+            results = [None] * len(tasks)
+            for future in as_completed(futures):
+                results[futures[future]] = future.result()
+                done(results[futures[future]])
+            return results
+        except BrokenProcessPool:  # e.g. a caller that spawn cannot re-import: carry on alone
+            with _pool_lock:
+                _pool = None
+    results = [function(task) for task in tasks]
+    for result in results:
+        done(result)
+    return results
+
+
+def _plan(samples: list, times: list, aspect: float) -> dict | None:
+    """Where the shooter should be in each frame; None means plain single-person tracking.
+
+    The sparse look only overrules the tracker when there are several people and it is sure which
+    one is shooting: on small, far-off players it often is not.
+    """
+    if not tracking.is_crowd(samples):
+        return None
+    track = tracking.choose(samples, aspect)
+    if not track or not tracking.confident(track, samples):
+        return None
+    where = tracking.expected(track, times)
+    return {"where": where, "windows": tracking.windows(where, times, aspect)}
+
+
+def _jumped(before: list, after: list, aspect: float) -> bool:
+    """True if two stretches are on different people in the frames they share."""
+    shared = dict(before[-OVERLAP:])
+    apart = []
+    for t, pose in after[:OVERLAP]:
+        other = shared.get(t)
+        if pose is not None and other is not None:
+            was, now = _whereabouts(other, aspect), _whereabouts(pose, aspect)
+            apart.append(tracking.distance(was[1], now[1], aspect) > JUMP * was[2])
+    return sum(apart) > len(apart) / 2
+
+
+def _sequence(frames: list, aspect: float, slowmo: float) -> PoseSequence:
+    blank = (np.zeros((33, 3)), np.zeros((33, 2)), np.zeros(33))
+    world, image, vis = (np.asarray([(pose or blank)[k] for _, pose in frames], float) for k in range(3))
+    ts = np.asarray([t for t, _ in frames])
+    ts = (ts - ts[0]) / slowmo
+    return PoseSequence(ts, world, image, vis, np.asarray([pose is not None for _, pose in frames], bool), aspect)
+
+
+def extract_pose(path, start=None, end=None, slowmo: float = 1.0, progress=None,
+                 hand: str = "right", lock=None) -> PoseSequence:
+    """slowmo: playback slowdown of the source (4 means 4x slow motion).
+
+    lock: optional (x, y, t) tap on the shooter, x and y normalised 0..1, t in seconds of the video.
+    """
     if not MODEL_PATH.exists():
         raise FileNotFoundError(f"Missing pose model at {MODEL_PATH}; see README.")
-    options = vision.PoseLandmarkerOptions(
-        base_options=mp_tasks.BaseOptions(model_asset_path=str(MODEL_PATH)),
-        running_mode=vision.RunningMode.VIDEO,
-    )
-    ts, world, image, vis, valid = [], [], [], [], []
-    last_ms = -1
-    aspect = 1.0
-    with vision.PoseLandmarker.create_from_options(options) as landmarker:
-        for t, frame in read_frames(path, start, end):
-            last_ms = max(int(t * 1000), last_ms + 1)
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            result = landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), last_ms)
-            found = bool(result.pose_world_landmarks)
-            aspect = frame.shape[1] / frame.shape[0]
-            if found:
-                w, n = result.pose_world_landmarks[0], result.pose_landmarks[0]
-                world.append([[p.x, p.y, p.z] for p in w])
-                image.append([[p.x, p.y] for p in n])
-                vis.append([p.visibility for p in w])
-            else:
-                world.append(np.zeros((33, 3)))
-                image.append(np.zeros((33, 2)))
-                vis.append(np.zeros(33))
-            ts.append(t)
-            valid.append(found)
-            if progress and len(ts) % 15 == 0:
-                progress(len(ts))
-    if not ts:
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise ValueError(f"Could not open video: {path}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    seconds = cap.get(cv2.CAP_PROP_FRAME_COUNT) / fps
+    cap.release()
+    if lock is not None:
+        frames, aspect = _follow_tap(path, start, end, lock, hand, progress)
+        return _sequence(frames, aspect, slowmo)
+    if end is not None:
+        seconds = min(seconds, end)
+    rate = min(fps, MAX_FPS)
+    parts = workers() if (seconds - (start or 0.0)) * rate >= MIN_PARALLEL_FRAMES else 1
+    common = {"path": str(path), "start": start, "end": end, "hand": hand}
+
+    step = max(round(rate / SCOUT_FPS), 1)
+    scouted = _run(_scout, [{**common, "step": step, "part": k, "parts": parts} for k in range(parts)])
+    times = scouted[0]["times"]
+    if not times:
         raise ValueError("No frames found in the selected time range.")
-    ts = (np.asarray(ts) - ts[0]) / slowmo
-    return PoseSequence(ts, np.asarray(world, float), np.asarray(image, float),
-                        np.asarray(vis, float), np.asarray(valid, bool), aspect)
+    aspect = scouted[0]["aspect"]
+    samples = [(t, people) for _, t, people in sorted((s for r in scouted for s in r["samples"]),
+                                                     key=lambda s: s[0])]
+    plan = _plan(samples, times, aspect)
+
+    # A tracker started mid-clip could pick up the wrong person unless a plan corrects it, or
+    # there is plainly only one person to find.
+    seen = sum(bool(people) for _, people in samples) >= STEADY_SHARE * len(samples)
+    if plan is None and (tracking.is_crowd(samples) or not seen):
+        parts = 1
+    counted = [0]
+
+    def report(chunk):
+        counted[0] = min(counted[0] + len(chunk), len(times))
+        if progress:
+            progress(counted[0])
+
+    def follow(count: int) -> list:
+        edges = [len(times) * k // count for k in range(count)] + [None]
+        tasks = [{**common, "first": a, "last": b, "plan": plan} for a, b in zip(edges, edges[1:])]
+        return [_follow(tasks[0], progress)] if count == 1 else _run(_follow, tasks, report)
+
+    chunks = follow(parts)
+    if plan is None and any(_jumped(a, b, aspect) for a, b in zip(chunks, chunks[1:])):
+        counted[0] = 0
+        chunks = follow(1)
+    frames = list(chunks[0])
+    edges = [len(times) * k // len(chunks) for k in range(len(chunks))]
+    for edge, chunk in zip(edges[1:], chunks[1:]):
+        frames += chunk[min(edge, OVERLAP):]
+    return _sequence(frames, aspect, slowmo)
 
 
 def smooth(seq: PoseSequence, sigma: float = 0.04, max_gap: float = 0.25) -> PoseSequence:

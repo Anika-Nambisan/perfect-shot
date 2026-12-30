@@ -55,7 +55,7 @@ def test_rejects_hidden_feet_once():
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import main, realdata  # noqa: E402
+from app import main, realdata, retrain  # noqa: E402
 
 client = TestClient(main.app)
 
@@ -63,6 +63,7 @@ client = TestClient(main.app)
 @pytest.fixture
 def server(monkeypatch, ensemble, tmp_path):
     monkeypatch.setattr(main, "current_model", lambda: ensemble)
+    monkeypatch.setattr(retrain.model, "gated_train", lambda **k: (True, {}))  # never retrain the real model
     monkeypatch.setattr(realdata, "_path", lambda key, folder: tmp_path / f"{key[5:]}.npz")
     return tmp_path
 
@@ -137,3 +138,12 @@ def test_shot_with_no_knee_bend_is_still_scored(server, fps):
             "frames": frames(seq)[start:start + event["frames"]],
             **{k: event[k] for k in ("dip", "set_point", "release")}}
     assert client.post("/api/score-rep", json=body).status_code == 200
+
+
+def test_public_server_keeps_no_training_data(server, monkeypatch):
+    monkeypatch.setenv("PERFECT_SHOT_TRAINING", "0")
+    client.post("/api/score-rep", json=payload(session="44444444"))
+    body = {"session_id": "44444444", "rep_id": 0, "result": "make"}
+    assert client.post("/api/rep-result", json=body).json() == {"saved": 0}
+    assert not (server / "44444444.npz").exists()
+    assert client.post("/api/label", json={"job_id": "x", "rep": 0, "outcome": "make"}).status_code == 403

@@ -1,9 +1,78 @@
 // Slump-Buster: analyse an uploaded video or a YouTube link.
 import { element, onSettingsChange, paint, request, say, settings } from "./settings.mjs";
 import { stopLive } from "./live/live.mjs";
+import { lockValue, toBox, toNormalised } from "./tap.mjs";
 
 const $ = (id) => document.getElementById(id);
 let result = null;
+let jobId = null;
+let run = 0; // bumped by every new analysis, so older polling loops stop touching the page
+let lock = null; // the tapped player: {x, y, t}
+let model = null; // last answer from /api/model-status
+let modelTimer = null;
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---- "X real shots learned" ----------------------------------------------------------------------
+async function refreshModel() {
+  clearTimeout(modelTimer);
+  try { model = await request("/api/model-status"); }
+  catch { model = null; }
+  const known = Number.isFinite(model?.real_shots);
+  $("modelpill").classList.toggle("hidden", !known);
+  if (known) {
+    $("modelpill").textContent = `Model: ${model.real_shots} real ${model.real_shots === 1 ? "shot" : "shots"} learned${model.training ? " · learning…" : ""}`;
+  }
+  showOutcomesCard();
+  if (model?.training) modelTimer = setTimeout(refreshModel, 4000);
+}
+
+// ---- tap-to-lock ---------------------------------------------------------------------------------
+const preview = $("preview");
+const box = () => [preview.clientWidth, preview.clientHeight, preview.videoWidth, preview.videoHeight];
+
+function paintLock() {
+  const shown = lock && Math.abs(preview.currentTime - lock.t) < 0.25;
+  const spot = shown && toBox(lock.x, lock.y, ...box());
+  $("lockring").classList.toggle("hidden", !spot);
+  if (spot) Object.assign($("lockring").style, { left: `${spot.left}px`, top: `${spot.top}px` });
+  $("lockclear").classList.toggle("hidden", !lock);
+  $("lockhint").textContent = lock ? `Player locked at ${lock.t.toFixed(1)}s. Tap again to change.`
+    : "Others in the shot? Scrub to a clear moment and tap the shooter.";
+}
+
+function setLock(next) {
+  lock = next;
+  paintLock();
+}
+
+$("file").addEventListener("change", () => {
+  const file = $("file").files[0];
+  if (preview.src) URL.revokeObjectURL(preview.src);
+  if (file) preview.src = URL.createObjectURL(file);
+  else preview.removeAttribute("src");
+  preview.load();
+  $("previewscrub").value = 0;
+  $("lockpanel").classList.toggle("hidden", !file);
+  $("lockpanel").classList.toggle("flex", Boolean(file));
+  setLock(null);
+});
+preview.addEventListener("loadedmetadata", () => {
+  $("previewscrub").max = Number.isFinite(preview.duration) ? preview.duration : 0;
+  preview.currentTime = 0.001; // iPhones show a blank box until the first seek
+});
+preview.addEventListener("error", () => {
+  if (preview.getAttribute("src")) $("lockhint").textContent = "This video can't be previewed here. You can still analyze it.";
+});
+preview.addEventListener("seeked", paintLock);
+preview.addEventListener("pointerup", (event) => {
+  const rect = preview.getBoundingClientRect();
+  const point = toNormalised(event.clientX - rect.left, event.clientY - rect.top, ...box());
+  if (point) setLock({ ...point, t: preview.currentTime });
+});
+$("previewscrub").addEventListener("input", () => { preview.currentTime = Number($("previewscrub").value); });
+$("lockclear").addEventListener("click", () => setLock(null));
+new ResizeObserver(paintLock).observe(preview);
 
 const HINTS = {
   "90": "Side on, far enough back that you and the rim both fit.",
@@ -12,6 +81,7 @@ const HINTS = {
 };
 
 onSettingsChange(() => {
+  refreshModel();
   const live = settings.mode === "reps";
   $("livepanel").classList.toggle("hidden", !live);
   $("form").classList.toggle("hidden", live);
@@ -26,6 +96,7 @@ const format = (value, unit) => unit === "deg" ? `${Math.round(value)}°` : unit
   : unit === "score" ? value.toFixed(2) : `${value.toFixed(2)}×`;
 
 function showMetrics(rep) {
+  document.querySelectorAll("#replist .rep-row").forEach((row) => row.setAttribute("aria-current", row.dataset.number === String(rep.number)));
   const box = $("metrics");
   box.replaceChildren(element("h2", "label", `Rep ${rep.number} measurements`));
   const rows = [...Object.entries(rep.metrics), ["mechanics"], ...Object.entries(rep.mechanics)];
@@ -63,6 +134,7 @@ function show(data) {
   $("rejected").replaceChildren(...data.rejected.map((r) => element("li", "", `Skipped a shot at ${r.time}s: ${r.reason}`)));
   const model = data.model;
   $("disclaimer").textContent = `Make probability is a form-based estimate, not a tracked result. Model trained on ${model.synthetic_reps} synthetic reps plus ${model.real_makes} real makes and ${model.real_misses} real misses.`;
+  showOutcomes(data);
   if (!has) return;
 
   const summary = data.summary;
@@ -74,12 +146,95 @@ function show(data) {
   $("fixlabel").textContent = flaw ? "#1 recurring flaw" : "#1 fix";
   $("fixtext").textContent = flaw ? `${flaw.text} (${flaw.count} of ${flaw.total} shots)` : first.fix.text;
   $("replist").replaceChildren(element("h2", "label", "Shots (tap for detail)"), ...data.reps.map((rep) => {
-    const button = element("button", "pill-button flex min-h-11 items-center justify-between gap-2 rounded-full bg-charcoal px-4 text-left text-sm tabular-nums");
+    const button = element("button", "pill-button rep-row flex min-h-11 items-center justify-between gap-2 rounded-full bg-charcoal px-4 text-left text-sm tabular-nums");
+    button.type = "button";
+    button.dataset.number = rep.number;
     button.append(element("span", "font-semibold", `${rep.number}. ${rep.fix.cue}`), element("span", "", `${rep.make_probability}%`));
     button.addEventListener("click", () => { showMetrics(rep); $("video").currentTime = rep.dip_time; });
     return button;
   }));
   showMetrics(first);
+}
+
+// ---- shot outcomes -------------------------------------------------------------------------------
+const OUTCOMES = [["make", "Make"], ["miss", "Miss"], ["skip", "Skip"]];
+
+function showOutcomesCard() {
+  const show = Boolean(result?.reps.length) && model?.enabled !== false;
+  $("outcomes").classList.toggle("hidden", !show);
+  $("outcomes").classList.toggle("flex", show);
+}
+
+function outcomeRow(job, rep, index) {
+  const row = element("div", "flex flex-wrap items-center justify-between gap-2 border-t border-smoke pt-3");
+  const pills = element("div", "pills");
+  const error = element("p", "w-full text-sm text-stop empty:hidden", "");
+  error.setAttribute("role", "alert");
+  pills.setAttribute("role", "group");
+  pills.setAttribute("aria-label", `Shot ${rep.number} outcome`);
+  let saved = "skip";
+  const press = (value) => [...pills.children].forEach((b) => b.setAttribute("aria-pressed", b.value === value));
+  pills.append(...OUTCOMES.map(([value, label]) => {
+    const button = element("button", "", label);
+    button.type = "button";
+    button.value = value;
+    button.addEventListener("click", async () => {
+      if (value === saved) return;
+      press(value);
+      error.textContent = "";
+      [...pills.children].forEach((b) => { b.disabled = true; }); // one save at a time, in order
+      try {
+        await request("/api/label", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ job_id: job, rep: index, outcome: value }),
+        });
+        saved = value;
+      } catch (failure) {
+        press(saved);
+        error.textContent = failure.message;
+      }
+      [...pills.children].forEach((b) => { b.disabled = false; });
+      refreshModel(); // saving may start a training run, and a 403 means labels are off
+    });
+    return button;
+  }));
+  press(saved);
+  row.append(element("span", "text-sm font-semibold", `Shot ${rep.number}`), pills, error);
+  return row;
+}
+
+function showOutcomes(data) {
+  $("outcomes").replaceChildren(element("h2", "label", "Shot outcome (helps the model learn)"),
+    ...data.reps.map((rep, index) => outcomeRow(jobId, rep, index)));
+  showOutcomesCard();
+}
+
+// ---- replay video, which may arrive after the numbers --------------------------------------------
+function showVideo(state) {
+  const ready = state === "ready";
+  $("video").classList.toggle("hidden", !ready);
+  $("play").classList.toggle("hidden", !ready);
+  $("videowait").classList.toggle("hidden", ready);
+  $("videowait").classList.toggle("flex", !ready);
+  $("videospin").classList.toggle("hidden", state === "failed");
+  $("videowaittext").textContent = state === "failed" ? "The replay video couldn't be made. Your scores are still good."
+    : "Drawing your replay…";
+}
+
+async function awaitVideo(mine, job) {
+  let errors = 0;
+  while (mine === run) {
+    await pause(1000);
+    let state;
+    try { state = await request(`/api/jobs/${job}`); errors = 0; }
+    catch { if (++errors < 5) continue; state = { video: "failed" }; }
+    if (mine !== run) return;
+    if (state.status === "error" || state.video === "failed") { showVideo("failed"); return; }
+    if (state.video === "rendering") continue;
+    $("video").src = state.result.video_url;
+    showVideo("ready");
+    return;
+  }
 }
 
 const spokenFix = () => (result.summary.recurring && result.reps.length > 1 ? result.summary.recurring : result.reps[0].fix).text;
@@ -102,20 +257,29 @@ $("form").addEventListener("submit", async (event) => {
   }
   body.set("hand", settings.hand);
   body.set("angle", settings.angle);
+  if (hasFile && lock) body.set("lock", lockValue(lock));
   say(" "); // phones only allow speech that was first started by a tap
+  const mine = ++run;
   $("go").disabled = true;
+  preview.pause();
   $("results").classList.replace("flex", "hidden");
+  $("video").removeAttribute("src");
+  $("video").load();
   $("status").textContent = "Uploading…";
   try {
     const job = await request("/api/analyze", { method: "POST", body });
     for (;;) {
-      await new Promise((resolve) => setTimeout(resolve, 800));
+      await pause(800);
       const state = await request(`/api/jobs/${job.job_id}`);
       if (state.status === "error") throw new Error(state.error);
       if (state.status === "done") {
-        $("video").src = state.result.video_url;
+        jobId = job.job_id;
+        const video = state.video ?? "ready";
+        if (video === "ready") $("video").src = state.result.video_url;
+        showVideo(video);
         show(state.result);
         if (result.reps.length) say(spokenFix());
+        if (video === "rendering") awaitVideo(mine, job.job_id); // not awaited: results are usable now
         break;
       }
       $("status").textContent = `${state.stage}${state.frames ? ` (${state.frames} frames)` : ""}…`;

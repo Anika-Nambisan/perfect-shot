@@ -3,7 +3,7 @@
 
     python scripts/harvest_training_data.py --dry-run                 # show the searches; no network
     python scripts/harvest_training_data.py --search --player "Sue Bird"
-    python scripts/harvest_training_data.py --add URL --player "Sue Bird" --label benchmark --start 0:05 --end 0:25 --preview
+    python scripts/harvest_training_data.py --add URL --player "Sue Bird" --label benchmark --start 5 --end 25 --preview
 
 --search only reads video titles. --add downloads that clip; --preview saves a picture of what
 was tracked and nothing else. Drop --preview once the picture shows the right person.

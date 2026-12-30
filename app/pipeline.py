@@ -5,19 +5,24 @@ from . import baseline as baselines
 from . import coach, ingest, overlay
 from .metrics import rep_metrics
 from .sequence import rep_sequence
+from .status import joint_status
 
 
 def analyze(source: str, workdir: Path, model, hand="right", angle="45", start=None, end=None,
-            slowmo=1.0, progress=None) -> dict:
+            slowmo=1.0, progress=None, lock=None, on_result=None) -> dict:
+    """on_result(result, shots) is called once the shots are scored, before the overlay video exists.
+
+    shots holds one (features, sequence) pair per rep, in order.
+    """
     notify = progress or (lambda stage, frames=None: None)
     notify("Finding your pose")
     video, clip_start, clip_end, seq, reps, rejected = ingest.analyze_source(
-        source, workdir, hand, start, end, slowmo, lambda frames: notify("Finding your pose", frames))
+        source, workdir, hand, start, end, slowmo, lambda frames: notify("Finding your pose", frames), lock=lock)
     standards = baselines.load()
-    assessments = [coach.assess(rep_metrics(seq, rep, hand), rep_sequence(seq, rep, hand), angle, model, standards)
-                   for rep in reps]
-    notify("Drawing skeleton overlay")
-    fps = overlay.render(video, clip_start, clip_end, seq, reps, hand, workdir / "overlay.mp4", slowmo)
+    shots = [(rep_metrics(seq, rep, hand), rep_sequence(seq, rep, hand)) for rep in reps]
+    assessments = [coach.assess(features, sequence, angle, model, standards) for features, sequence in shots]
+    statuses = [joint_status(a) for a in assessments]
+    fps = overlay.output_fps(seq, slowmo)
 
     message = None
     if not seq.valid.any():
@@ -25,13 +30,19 @@ def analyze(source: str, workdir: Path, model, hand="right", angle="45", start=N
     elif not reps:
         message = "No shot detected. Start recording before your dip and keep feet and hands in frame."
     mean = lambda key: round(sum(a[key] for a in assessments) / len(assessments)) if assessments else None
-    return {
+    result = {
         "message": message,
         "reps": [{"number": rep.number, "video_time": rep.release / fps,
-                  "dip_time": rep.dip / fps, **a} for rep, a in zip(reps, assessments)],
+                  "dip_time": rep.dip / fps, **a, "joints": joints}
+                 for rep, a, joints in zip(reps, assessments, statuses)],
         "rejected": [{"time": round(r.time, 2), "reason": r.reason} for r in rejected],
         "summary": {"count": len(reps), "make_probability": mean("make_probability"),
                     "similarity": mean("similarity"), "recurring": coach.recurring_flaw(assessments)},
         "model": model.info,
         "angle": angle,
     }
+    if on_result:
+        on_result(result, shots)
+    notify("Drawing skeleton overlay")
+    overlay.render(video, clip_start, clip_end, seq, reps, hand, workdir / "overlay.mp4", slowmo, statuses=statuses)
+    return result

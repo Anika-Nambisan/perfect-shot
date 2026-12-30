@@ -11,7 +11,10 @@ LIMBS = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23), (12, 24), (
 ARM = {"right": (12, 14, 16), "left": (11, 13, 15)}
 LEG = {"right": (24, 26, 28), "left": (23, 25, 27)}
 # BGR
-GREEN, ORANGE, WHITE, CYAN, PILL, MUTED = (120, 255, 90), (0, 150, 255), (255, 255, 255), (255, 220, 60), (31, 29, 29), (139, 134, 134)
+ORANGE, WHITE, NEUTRAL, PILL, MUTED = (0, 107, 255), (255, 255, 255), (222, 218, 214), (30, 28, 28), (159, 152, 152)
+# Joint states from status.joint_status: in range, out of range, behind the #1 fix.
+STATUS_COLOURS = {"good": (88, 209, 48), "drift": (10, 214, 255), "miss": (58, 69, 255)}
+TRUNK_JOINTS = {11, 12, 23, 24}
 RELEASE_BEFORE_S, RELEASE_AFTER_S, FOLLOW_S, SET_BEFORE_S, DIP_HOLD_S = 0.04, 0.2, 1.0, 0.08, 0.1
 
 
@@ -69,29 +72,65 @@ def _px(point) -> tuple[int, int]:
     return int(round(float(point[0]))), int(round(float(point[1])))
 
 
-def draw_skeleton(frame, points, vis, hand: str, unit: float) -> None:
-    arm = set(zip(ARM[hand][:-1], ARM[hand][1:]))
-    bones = [(points[a], points[b], ORANGE if (a, b) in arm else GREEN)
-             for a, b in LIMBS if min(vis[a], vis[b]) > 0.5]
-    joints = {j: points[j] for pair in LIMBS for j in pair if vis[j] > 0.5}
+def rep_spans(seq: PoseSequence, reps, labels: list[str]) -> list[int | None]:
+    """For each frame, the index of the rep it belongs to (its dip through follow-through), else None."""
+    owner: list[int | None] = [None] * len(seq.t)
+    for k, rep in enumerate(reps):
+        first = rep.dip
+        while first > 0 and labels[first - 1] == "DIP":
+            first -= 1
+        for i in range(first, len(seq.t)):
+            if seq.t[i] > rep.t_release + FOLLOW_S:
+                break
+            owner[i] = k
+    return owner
+
+
+def part_colours(hand: str, status: dict | None) -> tuple[dict, dict]:
+    """Colour of every limb and joint. Without a status only the shooting arm stands out, in orange."""
+    shoulder, elbow, wrist = ARM[hand]
+    upper, fore = (shoulder, elbow), (elbow, wrist)
+    legs = {(a, b) for side in LEG.values() for a, b in zip(side[:-1], side[1:])}
+    trunk = {(11, 12), (23, 24), (11, 23), (12, 24)}
+    shade = (lambda key: STATUS_COLOURS[status[key]]) if status else None
+
+    bones = {pair: NEUTRAL for pair in LIMBS}
+    joints = {j: NEUTRAL for pair in LIMBS for j in pair}
+    if not shade:
+        bones.update({upper: ORANGE, fore: ORANGE})
+        joints.update({j: ORANGE for j in ARM[hand]})
+        return bones, joints
+    bones.update({pair: shade("knee") for pair in legs})
+    bones.update({pair: shade("trunk") for pair in trunk})
+    bones.update({upper: shade("arm"), fore: shade("elbow")})
+    joints.update({j: shade("knee") for side in LEG.values() for j in side[1:]})
+    joints.update({j: shade("trunk") for j in TRUNK_JOINTS})
+    joints.update({shoulder: shade("arm"), elbow: shade("elbow"), wrist: shade("arm")})
+    return bones, joints
+
+
+def draw_skeleton(frame, points, vis, hand: str, unit: float, status: dict | None = None) -> None:
+    bone_colours, joint_colours = part_colours(hand, status)
+    bones = [(points[a], points[b], bone_colours[a, b]) for a, b in LIMBS if min(vis[a], vis[b]) > 0.5]
+    joints = {j: (points[j], colour) for j, colour in joint_colours.items() if vis[j] > 0.5}
     if min(vis[0], vis[11], vis[12]) > 0.5:  # neck and head
         neck = (points[11] + points[12]) / 2
         bones.append((neck, points[0], WHITE))
-        joints.update({"neck": neck, 0: points[0]})
+        joints.update({"neck": (neck, NEUTRAL), 0: (points[0], NEUTRAL)})
     thick = max(int(round(2.5 * unit)), 1)
     dot = max(int(round(3.5 * unit)), 2)
 
     glow = np.zeros_like(frame)
     for a, b, colour in bones:
         cv2.line(glow, _px(a), _px(b), colour, thick * 2, cv2.LINE_AA)
-    for point in joints.values():
-        cv2.circle(glow, _px(point), dot * 2, CYAN, -1, cv2.LINE_AA)
+    for point, colour in joints.values():
+        cv2.circle(glow, _px(point), dot * 2, colour, -1, cv2.LINE_AA)
     cv2.add(frame, cv2.GaussianBlur(glow, (0, 0), max(3 * unit, 1)) // 2, dst=frame)
 
     for a, b, colour in bones:
         cv2.line(frame, _px(a), _px(b), colour, thick, cv2.LINE_AA)
-    for point in joints.values():
-        cv2.circle(frame, _px(point), dot + thick, CYAN, max(thick // 2, 1), cv2.LINE_AA)  # ring
+    for point, colour in joints.values():
+        cv2.circle(frame, _px(point), dot + thick, colour, max(thick // 2, 1), cv2.LINE_AA)  # ring
         cv2.circle(frame, _px(point), max(dot - 1, 2), WHITE, -1, cv2.LINE_AA)
 
 
@@ -133,14 +172,15 @@ def pill(frame, x: int, y: int, width: int, height: int, opacity: float = 0.8) -
     cv2.addWeighted(shade, opacity, frame, 1 - opacity, 0, dst=frame)
 
 
-def draw_hud(frame, count: int, phase: str, elbow: float | None, knee: float | None, unit: float) -> None:
+def draw_hud(frame, count: int, phase: str, elbow: float | None, knee: float | None, unit: float,
+             colours=(ORANGE, NEUTRAL)) -> None:
     font = cv2.FONT_HERSHEY_SIMPLEX
     width = int(min(frame.shape[1] - 16, 400 * unit))
     x, y, height = (frame.shape[1] - width) // 2, int(10 * unit), int(64 * unit)
     pill(frame, x, y, width, height)
     show = lambda value: "--" if value is None else f"{value:.0f}\u00b0"
     cells = (("REP", str(count), WHITE, 0.0, 0.16), ("PHASE", phase or "READY", ORANGE if phase else MUTED, 0.16, 0.62),
-             ("ELBOW", show(elbow), CYAN, 0.62, 0.81), ("KNEE", show(knee), GREEN, 0.81, 1.0))
+             ("ELBOW", show(elbow), colours[0], 0.62, 0.81), ("KNEE", show(knee), colours[1], 0.81, 1.0))
     inner_x, inner = x + int(14 * unit), width - int(28 * unit)
     for label, value, colour, left, right in cells:
         cell_x, room = inner_x + int(left * inner), int((right - left) * inner) - int(4 * unit)
@@ -153,31 +193,39 @@ def draw_hud(frame, count: int, phase: str, elbow: float | None, knee: float | N
                     cv2.LINE_AA)
 
 
-def annotate(frame: np.ndarray, seq: PoseSequence, i: int, hand: str, sig: dict, phase: str, count: int) -> np.ndarray:
+def annotate(frame: np.ndarray, seq: PoseSequence, i: int, hand: str, sig: dict, phase: str, count: int,
+             status: dict | None = None) -> np.ndarray:
     """One output frame: the original picture, graded, with skeleton, arcs and HUD."""
     height, width = frame.shape[:2]
     unit = max(min(width, height) / 480, 0.6)
     out = grade(frame)
     elbow = knee = None
+    elbow_colour, knee_colour = ((STATUS_COLOURS[status["elbow"]], STATUS_COLOURS[status["knee"]]) if status
+                                 else (ORANGE, NEUTRAL))
     if seq.valid[i]:
         points, vis = seq.image[i] * [width, height], seq.vis[i]
         torso = np.linalg.norm((points[11] + points[12]) / 2 - (points[23] + points[24]) / 2)
-        draw_skeleton(out, points, vis, hand, unit * float(np.clip(torso / (110 * unit), 0.3, 1.2)))
+        draw_skeleton(out, points, vis, hand, unit * float(np.clip(torso / (110 * unit), 0.3, 1.2)), status)
         if min(vis[j] for j in ARM[hand]) > 0.5:
             elbow = float(sig["elbow"][i])
-            draw_angle(out, points, vis, ARM[hand], elbow, unit, CYAN)
+            draw_angle(out, points, vis, ARM[hand], elbow, unit, elbow_colour)
         if min(vis[j] for j in LEG[hand]) > 0.5:
             knee = float(sig["knee"][i])
-            draw_angle(out, points, vis, LEG[hand], knee, unit, GREEN)
-    draw_hud(out, count, phase, elbow, knee, unit)
+            draw_angle(out, points, vis, LEG[hand], knee, unit, knee_colour)
+    draw_hud(out, count, phase, elbow, knee, unit, (elbow_colour, knee_colour))
     return out
 
 
-def render(video, start, end, seq: PoseSequence, reps, hand: str, path, slowmo: float = 1.0) -> float:
-    """Returns the output frame rate; frame i of the output plays at i / fps seconds."""
+def render(video, start, end, seq: PoseSequence, reps, hand: str, path, slowmo: float = 1.0,
+           statuses: list[dict] | None = None) -> float:
+    """Returns the output frame rate; frame i of the output plays at i / fps seconds.
+
+    statuses holds one status.joint_status dict per rep, to colour that rep's skeleton.
+    """
     fps = output_fps(seq, slowmo)
     sig = signals(seq, hand)
     labels = phases(seq, reps, hand)
+    owner = rep_spans(seq, reps, labels)
     writer = None
     try:
         for i, (_, frame) in enumerate(read_frames(video, start, end)):
@@ -191,7 +239,9 @@ def render(video, start, end, seq: PoseSequence, reps, hand: str, path, slowmo: 
                     macro_block_size=2, output_params=["-movflags", "+faststart"])
                 writer.send(None)
             count = sum(rep.release <= i for rep in reps)
-            writer.send(annotate(frame, seq, i, hand, sig, labels[i], count))
+            k = owner[i]
+            status = statuses[k] if statuses and k is not None and k < len(statuses) else None
+            writer.send(annotate(frame, seq, i, hand, sig, labels[i], count, status))
     finally:
         if writer is not None:
             writer.close()

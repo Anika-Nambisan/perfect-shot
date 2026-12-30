@@ -1,4 +1,5 @@
 """FastAPI server: upload or link a clip, poll the job, watch the result."""
+import hashlib
 import os
 import shutil
 import tempfile
@@ -6,13 +7,14 @@ import threading
 import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ingest, model as models, pipeline
+from . import ingest, labels, model as models, pipeline, pose
 from .baseline import ANGLES
 from .live import build_router
 from .pose import MODEL_PATH as POSE_MODEL
@@ -25,7 +27,15 @@ MAX_JOBS_KEPT = 8
 MAX_PENDING = 4
 YOUTUBE_ENABLED = os.environ.get("PERFECT_SHOT_YOUTUBE", "1") != "0"
 
-app = FastAPI(title="The Perfect Shot")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    pose.warm()  # start the tracking processes now, so the first video does not wait for them
+    yield
+
+
+app = FastAPI(title="The Perfect Shot", lifespan=lifespan)
 jobs: "OrderedDict[str, dict]" = OrderedDict()
 jobs_lock = threading.Lock()
 worker = ThreadPoolExecutor(max_workers=1)  # pose estimation is CPU-bound
@@ -43,19 +53,54 @@ def current_model():
         return _model["value"]
 
 
+def source_key(source: str, options: dict) -> str:
+    """The same clip analysed again gets the same key, so relabelling replaces rather than duplicates."""
+    if not source.startswith(("http://", "https://")):
+        digest = hashlib.sha1()
+        with open(source, "rb") as handle:
+            while chunk := handle.read(1 << 20):
+                digest.update(chunk)
+        source = digest.hexdigest()
+    return "|".join(["upload", source, options["start"], options["end"], options["hand"]])
+
+
+def parse_lock(text: str) -> tuple[float, float, float] | None:
+    """The tapped person as "x,y,t": x and y as shares of the picture, t in seconds."""
+    if not text.strip():
+        return None
+    try:
+        x, y, t = (float(part) for part in text.split(","))
+    except ValueError:
+        raise HTTPException(422, "Bad tap position")
+    if not (0 <= x <= 1 and 0 <= y <= 1 and 0 <= t < 86400):
+        raise HTTPException(422, "Bad tap position")
+    return x, y, t
+
+
 def run_job(job_id: str, source: str, options: dict) -> None:
     job = jobs[job_id]
 
     def progress(stage, frames=None):
-        job.update(status="running", stage=stage, frames=frames)
+        if job["status"] != "done":  # drawing the video must not hide results already shown
+            job.update(status="running", stage=stage, frames=frames)
+
+    def ready(result, shots):
+        """Scores are in: show them now, while the replay video is still being drawn."""
+        result["video_url"] = f"/api/jobs/{job_id}/video"
+        job.update(shots=shots, angle=options["angle"], source_key=key, labels={}, result=result,
+                   video="rendering")
+        job["status"] = "done"  # last, so a poll never sees "done" without the rest
 
     try:
         progress("Loading model")
-        result = pipeline.analyze(source, job["dir"], current_model(), progress=progress, **options)
-        result["video_url"] = f"/api/jobs/{job_id}/video"
-        job.update(status="done", result=result)
+        key = source_key(source, options)
+        pipeline.analyze(source, job["dir"], current_model(), progress=progress, on_result=ready, **options)
+        job["video"] = "ready"
     except Exception as error:  # surfaced to the user; yt-dlp/OpenCV raise many types
-        job.update(status="error", error=str(error)[:300])
+        if job["status"] == "done":
+            job["video"] = "failed"  # the scores stand; only the replay is missing
+        else:
+            job.update(status="error", error=str(error)[:300])
     finally:
         for file in job["dir"].iterdir():
             if file.name != "overlay.mp4":
@@ -66,7 +111,7 @@ def new_job() -> tuple[str, dict]:
     with jobs_lock:
         if sum(j["status"] in ("queued", "running") for j in jobs.values()) >= MAX_PENDING:
             raise HTTPException(429, "Busy: wait for the current analysis to finish")
-        finished = [k for k, j in jobs.items() if j["status"] in ("done", "error")]
+        finished = [k for k, j in jobs.items() if j["status"] in ("done", "error") and j.get("video") != "rendering"]
         while len(jobs) >= MAX_JOBS_KEPT and finished:
             shutil.rmtree(jobs.pop(finished.pop(0))["dir"], ignore_errors=True)
         job_id = uuid.uuid4().hex
@@ -85,7 +130,8 @@ def config():
 
 @app.post("/api/analyze")
 def analyze(file: UploadFile | None = File(None), youtube_url: str = Form(""), start: str = Form(""),
-            end: str = Form(""), hand: str = Form("right"), angle: str = Form("45"), slowmo: float = Form(1.0)):
+            end: str = Form(""), hand: str = Form("right"), angle: str = Form("45"), slowmo: float = Form(1.0),
+            lock: str = Form("")):
     url = youtube_url.strip()
     if hand not in ("right", "left") or angle not in ANGLES:
         raise HTTPException(422, "Unknown hand or camera angle")
@@ -102,6 +148,7 @@ def analyze(file: UploadFile | None = File(None), youtube_url: str = Form(""), s
     except ValueError as error:
         raise HTTPException(422, str(error))
 
+    tapped = parse_lock(lock)
     job_id, job = new_job()
     source = url
     if not url:
@@ -115,7 +162,7 @@ def analyze(file: UploadFile | None = File(None), youtube_url: str = Form(""), s
                     discard(job_id)
                     raise HTTPException(413, "Video is larger than 500 MB")
                 handle.write(chunk)
-    options = {"hand": hand, "angle": angle, "start": start, "end": end, "slowmo": slowmo}
+    options = {"hand": hand, "angle": angle, "start": start, "end": end, "slowmo": slowmo, "lock": tapped}
     worker.submit(run_job, job_id, source, options)
     return {"job_id": job_id}
 
@@ -124,7 +171,8 @@ def analyze(file: UploadFile | None = File(None), youtube_url: str = Form(""), s
 def job_status(job_id: str):
     if job_id not in jobs:
         raise HTTPException(404, "Unknown or expired job")
-    return {k: v for k, v in dict(jobs[job_id]).items() if k != "dir"}  # copy: the worker writes it
+    private = ("dir", "shots", "labels", "source_key", "angle")
+    return {k: v for k, v in dict(jobs[job_id]).items() if k not in private}  # copy: the worker writes it
 
 
 @app.get("/api/jobs/{job_id}/video")
@@ -143,5 +191,6 @@ def pose_model():
 
 
 app.include_router(build_router(lambda: current_model()))
+app.include_router(labels.build_router(lambda job_id: jobs[job_id] if "shots" in jobs.get(job_id, {}) else None))
 app.mount("/vendor/tasks-vision", StaticFiles(directory=VISION, check_dir=False), name="vision")
 app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")

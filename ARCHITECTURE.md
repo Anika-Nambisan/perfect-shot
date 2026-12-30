@@ -28,6 +28,23 @@ live camera (Rep-Counter)
 | FastAPI + Uvicorn | Web server and job queue (one video at a time) |
 | Tailwind CSS, plain JavaScript | Mobile UI; Web Speech API for the voice coach |
 
+## Following the shooter
+MediaPipe can report up to three people. A first pass looks at about 3 frames a second, links people from frame to
+frame by where their hips are, and picks the one whose wrist rises above their head (`app/tracking.py`; the live screen
+applies the same rules in `static/live/tracker.mjs`, keeping a separate shot detector for each person in view). Tapping a person overrides the choice. Each frame is then tracked
+for one person only, and longer videos are split across processes. The first pass overrides ordinary tracking only when
+there is a crowd and it is confident, because it often cannot see small, far-off players at all.
+
+Tracking three people costs about three times as much as one, so the live screen tracks one, checks for others once a
+second, and tracks three only while there are others in view.
+
+Uploaded results are shown as soon as they are scored; the replay video is drawn afterwards.
+
+## Labels and retraining
+Each uploaded shot can be marked make or miss (and on the 90° live view it is judged automatically). The shot is saved
+to `data/real_shots/` and the model retrains in the background, one run at a time, behind the Brier-score gate below.
+`PERFECT_SHOT_TRAINING=0` turns this off.
+
 ## The math
 
 ### 3D world landmarks
@@ -224,7 +241,13 @@ summary. Makes and misses are saved to `data/real_shots/` and used the next time
 * Make tracking has only been unit-tested with made-up ball paths, never on real ball footage. A ball passing in
   front of the net can read as a make, and an orange shirt near the rim can confuse it.
 * From the 90° side you stand 6 m or more away and appear small, so form readings there are less trustworthy.
-* Pose follows one person. On a courtside clip of a small, distant player, it tracked a spectator instead.
+* Choosing the shooter in a crowd is unreliable for small, distant players: on one courtside clip the track still
+  drifted to a coach or a seated man late on. Tap-to-lock results can depend on the moment you tap.
+* In live mode with a crowd in view, a bystander who raises an arm can take the lock and a shot goes uncounted (seen on
+  a courtside clip: 1 of 2 counted without a tap, 2 of 2 after tapping the shooter).
+* Tapping a player in an uploaded video is sensitive to the moment tapped, and can find fewer shots than no tap.
+* Training labels come from whoever uses the app, so wrong labels teach the model wrong things. The Brier gate only
+  catches damage it can measure, and checks real shots only once there are 50.
 * The subject needs to be large in frame. At about 190 pixels tall, elbow angles were off by around 20°.
 * A catch above the head followed by a full arm extension could count as a rep.
 * Front-on views make elbow and knee angles less reliable, since they bend mostly in depth.
