@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from app import clipcache, ingest, main
+from app import clipcache, ingest, main, youtube
 
 URL = "https://youtu.be/abcDEF12345"
 
@@ -174,7 +174,7 @@ class FakeDL:
 
 @pytest.mark.parametrize("start,end,percents", [(10.0, 20.0, [20, 50, 100]), (None, None, [25, 64, 100])])
 def test_progress_is_measured(tmp_path, monkeypatch, start, end, percents):
-    monkeypatch.setattr(ingest.yt_dlp, "YoutubeDL", FakeDL)
+    monkeypatch.setattr(youtube.yt_dlp, "YoutubeDL", FakeDL)
     seen = []
     ingest.fetch(URL, folder(tmp_path, "job"), start, end, seen.append)
     assert seen == percents

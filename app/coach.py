@@ -1,6 +1,7 @@
 """Turn measurements into make %, similarity score and the one thing to fix."""
 from . import baseline as baselines
 from .model import calibrate
+from .synthetic import MISS_RULE
 
 # (spoken cue, full coaching line) for a value below / above its window.
 CUES = {
@@ -31,11 +32,45 @@ CHANNEL_METRICS = {"elbow": ("elbow_release", "hitch"), "knee": ("knee_dip",),
                    "shoulder": ("shoulder_release",), "wrist_height": ("release_height",)}
 
 
-def top_fix(rows: dict, by_feature: dict, by_channel: dict, baseline: dict) -> dict:
-    """Among out-of-window measurements, the one the model says costs the most."""
+MIN_MODE_SHARE = 0.45   # the likeliest miss type must stand out from an even third
+MODE_EVIDENCE = 0.5     # and rest on a delta at least this share of the rep's largest (in tolerances)
+MISS_NOTES = {"short": "This pattern tends to come up short.", "flat": "This pattern tends to miss flat.",
+              "off_line": "This pattern tends to miss off line."}
+SHORT_HOLD_S = 0.2      # follow-through dropped sooner than this
+FORWARD_PUSH = 0.3      # drive ratio (up / forward wrist speed) below this is mostly forward
+HOLD_IT = ("Hold it", "Your angles are in range; hold your follow-through a beat longer.")
+
+
+def _mode_metrics(rows: dict, mode: str, baseline: dict) -> list[str]:
+    """Out-of-window measurements, on the side that the rule ties to this miss type, large enough to cite."""
+    info = {**baseline["metrics"], **baseline["mechanics"]}
+    size = {k: abs(row["delta"]) / info[k]["tolerance"] for k, row in rows.items() if row["delta"] != 0}
+    return [k for k in size if k in MISS_RULE[mode] and MISS_RULE[mode][k][0] * rows[k]["delta"] >= 0
+            and size[k] >= MODE_EVIDENCE * max(size.values())]
+
+
+def miss_mode_to_show(chances: dict | None, rows: dict, baseline: dict) -> str | None:
+    """The likeliest miss type, or None unless it stands out and the measured deltas support it."""
+    if not chances:
+        return None
+    mode = max(chances, key=chances.get)
+    return mode if chances[mode] >= MIN_MODE_SHARE and _mode_metrics(rows, mode, baseline) else None
+
+
+def top_fix(rows: dict, by_feature: dict, by_channel: dict, baseline: dict, mode: str | None = None,
+            features: dict | None = None) -> dict:
+    """Among out-of-window measurements, the one the model says costs the most.
+
+    With a miss type (from miss_mode_to_show), the choice is among the measurements that lead to it.
+    """
+    features = features or {}
+    hold, drive = (features.get(k, float("nan")) for k in ("follow_through_hold", "drive_ratio"))
     outside = [k for k, row in rows.items() if row["delta"] != 0]
     if not outside:
-        return {"metric": None, "cue": GOOD[0], "text": GOOD[1]}
+        cue, text = HOLD_IT if hold < SHORT_HOLD_S else GOOD
+        return {"metric": None, "cue": cue, "text": text}
+    if mode:
+        outside = _mode_metrics(rows, mode, baseline) or outside
     cost = {k: by_feature.get(k, 0.0) for k in outside}
     for channel, keys in CHANNEL_METRICS.items():
         for key in keys:
@@ -46,6 +81,12 @@ def top_fix(rows: dict, by_feature: dict, by_channel: dict, baseline: dict) -> d
         info = {**baseline["metrics"], **baseline["mechanics"]}
         worst = max(outside, key=lambda k: abs(rows[k]["delta"]) / info[k]["tolerance"])
     cue, text = CUES[worst][rows[worst]["delta"] > 0]
+    if mode:
+        text += " " + MISS_NOTES[mode]
+    if hold < SHORT_HOLD_S and worst in ("elbow_release", "shoulder_release", "release_height"):
+        text += " Hold the follow-through; it dropped early."
+    if drive < FORWARD_PUSH and worst == "trajectory_angle":
+        text += " Your wrist is moving more forward than up at release."
     return {"metric": worst, "cue": cue, "text": text}
 
 
@@ -54,15 +95,23 @@ def assess(features: dict, sequence, angle: str, model, baseline: dict) -> dict:
     mechanics = baselines.compare_mechanics(features, angle, baseline)
     probability, spread = model.predict(features, sequence, angle)
     similarity = round(baselines.similarity(comparison))
-    probability = calibrate(probability, similarity, model.info)
+    # My Baseline moves the Form Score and coaching, never the make estimate, which keeps the pro windows.
+    pro = baselines.compare(features, angle, {**baseline, "windows": baseline.get("pro_windows", baseline["windows"])})
+    probability = calibrate(probability, round(baselines.similarity(pro)), model.info)
     by_feature, by_channel = model.attribute(features, sequence, angle)
+    rows = {**comparison, **mechanics}
+    chances = model.predict_modes(features, sequence, angle)
+    mode = miss_mode_to_show(chances, rows, baseline)
     return {
+        "miss_modes": None if chances is None else {k: round(v, 3) for k, v in chances.items()},
+        "miss_mode": mode,
         "make_probability": round(100 * probability),
         "uncertainty": round(100 * spread),
         "similarity": similarity,
+        "targets": "mine" if angle in baseline.get("sources", {}) else "pro",
         "metrics": comparison,
         "mechanics": mechanics,
-        "fix": top_fix({**comparison, **mechanics}, by_feature, by_channel, baseline),
+        "fix": top_fix(rows, by_feature, by_channel, baseline, mode, features),
     }
 
 

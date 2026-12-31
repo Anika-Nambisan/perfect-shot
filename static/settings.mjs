@@ -1,6 +1,6 @@
 // Quick-setup toggles kept in localStorage, and the voice coach. Shared by both modes.
 const STORE = "perfect-shot-setup";
-const DEFAULTS = { hand: "right", angle: "45", audio: "on", mode: "reps", target: "10" };
+const DEFAULTS = { hand: "right", angle: "45", audio: "on", mode: "reps", target: "10", targets: "pro" };
 export const settings = load();
 const listeners = [];
 

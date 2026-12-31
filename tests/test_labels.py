@@ -146,6 +146,6 @@ def test_smoke_test_writes_only_where_told(tmp_path):
     done = subprocess.run([*command, str(out)], capture_output=True, text=True, timeout=300)
     assert done.returncode == 0, done.stdout + done.stderr
     assert (out / "shot_model.pt").exists() and (out / "eval_report.json").exists()
-    assert model.load(out / "shot_model.pt").info["real_makes"] == 4
+    assert model.load(out / "shot_model.pt").info["real_makes"] == 6
     refused = subprocess.run([*command, str(ROOT / "models" / "x")], capture_output=True, text=True)
     assert refused.returncode == 2 and not (ROOT / "models" / "x").exists()

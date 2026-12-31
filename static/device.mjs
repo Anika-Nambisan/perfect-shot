@@ -1,7 +1,8 @@
 // The logic of analysing a video file on the device: which frames to look at, which of them are shots,
 // and the result the page shows. No DOM here; tests/device.test.mjs runs it in Node.
+import { detectAngle } from "./live/angle.mjs";
 import { RepDetector, signals, smooth } from "./live/detector.mjs";
-import { feedReps, person, ShooterLock, toFrame } from "./live/tracker.mjs";
+import { feedReps, OneEuro, person, ShooterLock, toFrame } from "./live/tracker.mjs";
 
 export const FPS = 15;            // as app/pose.py
 export const MAX_SECONDS = 600;
@@ -41,7 +42,8 @@ export function findShots(samples, { hand, aspect, start = 0, slowmo = 1, lock =
   if (lock) {
     chosen = followTap(samples, lock, lockOn);
     const detector = new RepDetector(hand);
-    samples.forEach((s, i) => keep(detector.push(toFrame(chosen[i], real(s.t)))));
+    const filter = new OneEuro();
+    samples.forEach((s, i) => keep(detector.push(filter.push(toFrame(chosen[i], real(s.t))))));
     keep(detector.flush());
   } else {
     const detectors = new Map();
@@ -51,7 +53,8 @@ export function findShots(samples, { hand, aspect, start = 0, slowmo = 1, lock =
     });
     keep(detectors.get(lockOn.trackId)?.flush());
   }
-  const frames = smooth(samples.map((s, i) => toFrame(chosen[i], real(s.t))));
+  const filter = new OneEuro();
+  const frames = smooth(samples.map((s, i) => filter.push(toFrame(chosen[i], real(s.t)))));
   const readout = readouts(frames, events.filter((e) => e.status === "rep"), hand);
   const path = samples.map((s, i) => ({ t: s.t, points: chosen[i]?.landmarks ?? null, ...readout[i] }));
   return { events, path, found: chosen.some(Boolean) };
@@ -146,11 +149,15 @@ export function shotPayload(event, max = MAX_FRAMES) {
 
 const mean = (rows, key) => (rows.length ? Math.round(rows.reduce((sum, r) => sum + r[key], 0) / rows.length) : null);
 
+// The camera view of a video, from dip to release of all its shots ("45" if it has none).
+export const videoAngle = (events) => detectAngle(
+  events.filter((e) => e.status === "rep").flatMap((e) => e.frames.slice(e.dip, e.release + 1)));
+
 // The same shape as app/pipeline.py's result, from the answers of /api/score-rep.
 // shots: [{event, scored}]. Times are in seconds of the video file, which is what the replay plays.
-export function buildResult(shots, events, { angle, model, start = 0, slowmo = 1, found = true }) {
+export function buildResult(shots, events, { angle, angleDetected = false, model, start = 0, slowmo = 1, found = true }) {
   const reps = shots.map(({ event, scored }, i) => {
-    const { rep_id, recurring, ...assessment } = scored;
+    const { rep_id, recurring, angle: _, angle_detected: __, ...assessment } = scored;
     return {
       number: i + 1, rep_id,
       dip_time: start + event.tDip * slowmo, video_time: start + event.tRelease * slowmo,
@@ -170,6 +177,7 @@ export function buildResult(shots, events, { angle, model, start = 0, slowmo = 1
     },
     model,
     angle,
+    angle_detected: angleDetected,
   };
 }
 

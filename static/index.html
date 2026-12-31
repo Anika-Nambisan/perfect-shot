@@ -34,6 +34,11 @@
       </div>
     </div>
     <p id="anglehint" class="text-[13px] text-slate"></p>
+    <div class="flex flex-col gap-1.5">
+      <h3 class="label">Form targets</h3>
+      <div class="seg seg-wide" data-setting="targets"><button data-value="mine">My Baseline</button><button data-value="pro">Pro Benchmark</button></div>
+      <p class="targetsnote text-[13px] text-slate" role="status"></p>
+    </div>
     <p id="modelpill" class="model-pill hidden" role="status"></p>
   </section>
 
@@ -67,8 +72,9 @@
       <div class="seg seg-wide" data-setting="hand"><button type="button" data-value="left">Left</button><button type="button" data-value="right">Right</button></div>
     </div>
     <div class="flex flex-col gap-1.5">
-      <h3 class="label">Camera angle</h3>
-      <div class="seg seg-cols" data-setting="angle"><button type="button" data-value="90">90° Side (Preferred)</button><button type="button" data-value="45">45° Water Bottle</button><button type="button" data-value="front">Under the Basket</button></div>
+      <h3 class="label">Form targets</h3>
+      <div class="seg seg-wide" data-setting="targets"><button type="button" data-value="mine">My Baseline</button><button type="button" data-value="pro">Pro Benchmark</button></div>
+      <p class="targetsnote text-[13px] text-slate" role="status"></p>
     </div>
     <div class="grid grid-cols-3 gap-2">
       <label class="label">Start<input name="start" placeholder="0:00" class="field mt-1"></label>
@@ -90,11 +96,14 @@
         <h2 class="label">Form Score</h2>
         <div class="hero mt-1 text-7xl"><span id="similarity"></span><span class="text-2xl text-slate"> / 100</span></div>
         <p id="scorenote" class="text-[13px] text-slate empty:hidden"></p>
+        <p id="targetsused" class="text-[13px] text-slate empty:hidden"></p>
+        <p id="anglepill" class="model-pill mx-auto mt-2 hidden w-fit"></p>
       </div>
       <div class="flex flex-col gap-1 border-t border-line pt-3">
         <div class="flex items-baseline justify-between gap-3"><h3 class="label">AI Make Estimate</h3><span id="make" class="hero text-2xl"></span></div>
         <p id="samples" class="text-left text-[13px] text-slate"></p>
         <p id="spread" class="text-left text-[13px] text-slate"></p>
+        <p id="misstype" class="text-left text-[13px] text-slate empty:hidden"></p>
       </div>
     </div>
     <button id="jump" type="button" class="secondary hidden self-center text-sm">Log outcome to train model ↓</button>
@@ -111,7 +120,7 @@
     <ul id="rejected" class="px-2 text-sm text-slate"></ul>
     <p id="disclaimer" class="px-2 text-xs text-slate"></p>
     <div id="outcomes" class="card hidden scroll-mt-4 flex-col gap-3" tabindex="-1">
-      <h2 class="label">Shot outcome (helps the model learn)</h2>
+      <h2 class="label">Shot outcome (training and My Baseline)</h2>
       <div id="outcomerows" class="flex flex-col gap-3"></div>
       <p id="learned" class="text-[13px] text-slate tabular-nums empty:hidden" role="status"></p>
     </div>

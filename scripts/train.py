@@ -5,7 +5,9 @@ Each NBA/WNBA make is paired with a counterfactual miss (the same rep with a dro
 or rushed release) for fine-tuning only; --no-counterfactuals leaves them out. They are never saved,
 counted as real shots or used to score the model.
 
+Real outcomes fine-tune the model only once there are 5 or more real misses beside the makes.
 The installed model is kept if the new one has a worse Brier score. --force installs it anyway.
+--rebuild PATH (used by the app) writes a new model there if the file is missing or does not fit this code.
 
 --smoke-test is a quick end-to-end check for CI on a tiny simulated set. It writes to a temporary
 directory (or --out) and never touches models/ or data/. The model it makes is not worth using.
@@ -30,7 +32,7 @@ def smoke_test(out: Path) -> list[str]:
         stale.unlink(missing_ok=True)
     shot = synthetic.measure(synthetic.trajectory(synthetic.Shot(), angle="45"))
     for clip, label, league in (("smoke-a", "make", "WNBA"), ("smoke-b", "miss", "user")):
-        realdata.save(clip, [label] * 4, "45", [shot] * 4, out / "real_shots", league=league)
+        realdata.save(clip, [label] * 6, "45", [shot] * 6, out / "real_shots", league=league)
 
     model.gated_train(path=path, real=realdata.load(out / "real_shots"), samples=800, epochs=2,
                       compare=False, cache_dir=out)
@@ -47,7 +49,9 @@ def smoke_test(out: Path) -> list[str]:
     saved = json.loads(report_path.read_text())
     if "synthetic_test" not in saved:
         problems.append(f"{report_path.name} has no test scores")
-    if saved.get("training", {}).get("counterfactual_misses") != 4:  # one per WNBA make
+    if loaded.predict_modes(*shot, "45") is None or "miss_modes" not in saved:
+        problems.append("the miss-type head is missing")
+    if saved.get("training", {}).get("counterfactual_misses") != 6:  # one per WNBA make
         problems.append("counterfactual misses were not paired with the WNBA makes")
     return problems
 
@@ -68,6 +72,7 @@ def main() -> int:
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--no-counterfactuals", action="store_true", help="fine-tune on real shots only")
     parser.add_argument("--out", type=Path, help="where --smoke-test writes (default: a temporary directory)")
+    parser.add_argument("--rebuild", type=Path, help="write a new model here if this one does not fit")
     args = parser.parse_args()
     if args.out and not args.smoke_test:
         parser.error("--out only applies to --smoke-test")
@@ -75,6 +80,12 @@ def main() -> int:
         if args.out and any(args.out.resolve().is_relative_to(ROOT / name) for name in ("models", "data")):
             parser.error("--out must be outside models/ and data/")
         return run_smoke_test(args.out)
+
+    if args.rebuild:
+        if not model.is_current(args.rebuild):
+            model.backup(args.rebuild)
+            model.train(path=args.rebuild, compare=False)
+        return 0
 
     accepted, report = model.gated_train(force=args.force, counterfactuals=not args.no_counterfactuals)
     print(json.dumps(report, indent=2))

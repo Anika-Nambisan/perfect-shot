@@ -172,6 +172,36 @@ export class ShooterLock {
   }
 }
 
+// As pose.py's one_euro: heavy smoothing for a still joint, light for a fast one.
+const EURO_MIN_CUTOFF = 1.5, EURO_BETA = 30, EURO_SPEED_CUTOFF = 1, EURO_MAX_GAP_S = 0.25;
+const share = (cutoff, dt) => 1 / (1 + 1 / (2 * Math.PI * cutoff * dt));
+
+export class OneEuro {
+  constructor() { this.value = null; this.speed = null; this.t = 0; }
+
+  // A RepDetector frame in, the same frame with its world joints filtered out. Empty frames pass through.
+  push(frame) {
+    if (!frame.valid) return frame;
+    const dt = frame.t - this.t;
+    if (!this.value || !(dt > 0 && dt <= EURO_MAX_GAP_S)) {
+      this.value = frame.world.map((p) => [...p]);
+      this.speed = frame.world.map(() => [0, 0, 0]);
+    } else {
+      const slow = share(EURO_SPEED_CUTOFF, dt);
+      frame.world.forEach((point, j) => {
+        const value = this.value[j], speed = this.speed[j];
+        for (let k = 0; k < 3; k++) speed[k] += slow * ((point[k] - value[k]) / dt - speed[k]);
+        const fast = share(EURO_MIN_CUTOFF + EURO_BETA * Math.hypot(...speed), dt);
+        for (let k = 0; k < 3; k++) value[k] += fast * (point[k] - value[k]);
+      });
+    }
+    this.t = frame.t;
+    return { ...frame, world: this.value.map((p) => [...p]) };
+  }
+}
+
+const filters = new WeakMap(); // each rep detector's own filter: two people are never mixed
+
 const zeros = (n) => Array.from({ length: 33 }, () => Array(n).fill(0));
 
 // One RepDetector frame for a person, or an empty frame if they were not seen.
@@ -195,7 +225,8 @@ export function feedReps(detectors, lock, poses, t, newDetector) {
   let shot = null;
   for (const [id, detector] of detectors) {
     if (!lock.tracks.some((track) => track.id === id)) { detectors.delete(id); continue; }
-    const event = detector.push(toFrame(seen.get(id), t));
+    if (!filters.has(detector)) filters.set(detector, new OneEuro());
+    const event = detector.push(filters.get(detector).push(toFrame(seen.get(id), t)));
     if (event && id === lock.trackId) shot = event;
   }
   return shot;

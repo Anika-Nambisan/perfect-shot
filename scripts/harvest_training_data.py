@@ -20,7 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app import baseline, ingest, realdata  # noqa: E402
+from app import baseline, ingest, realdata, youtube  # noqa: E402
 from app.metrics import METRIC_KEYS, rep_metrics  # noqa: E402
 from app.sequence import rep_sequence  # noqa: E402
 
@@ -170,22 +170,23 @@ def shot_frames(video, start, end, sequence, reps) -> list[dict]:
 
 def search(pairs, roster: dict, per_query: int) -> list[dict]:
     """Video titles and links only; nothing is downloaded."""
-    import yt_dlp
-
     found, seen = [], set()
     options = {**ingest.NETWORK_OPTIONS, "quiet": True, "no_warnings": True, "extract_flat": True,
                "skip_download": True}
-    with yt_dlp.YoutubeDL(options) as ydl:
-        for player, query in pairs:
-            for item in ydl.extract_info(f"ytsearch{per_query}:{query}", download=False).get("entries") or []:
-                title, url = item.get("title") or "", item.get("url") or ""
-                surname = player["name"].split()[-1].lower()
-                if (url in seen or surname not in title.lower() or unwanted(title, roster)
-                        or (item.get("duration") or 0) > MAX_VIDEO_S):
-                    continue
-                seen.add(url)
-                found.append({"player": player["name"], "league": player["league"], "title": title,
-                              "url": url, "seconds": item.get("duration")})
+
+    def results(query):
+        return youtube.run(options, lambda ydl: ydl.extract_info(f"ytsearch{per_query}:{query}", download=False))
+
+    for player, query in pairs:
+        for item in results(query).get("entries") or []:
+            title, url = item.get("title") or "", item.get("url") or ""
+            surname = player["name"].split()[-1].lower()
+            if (url in seen or surname not in title.lower() or unwanted(title, roster)
+                    or (item.get("duration") or 0) > MAX_VIDEO_S):
+                continue
+            seen.add(url)
+            found.append({"player": player["name"], "league": player["league"], "title": title,
+                          "url": url, "seconds": item.get("duration")})
     return found
 
 
@@ -316,7 +317,11 @@ def main(argv=None) -> int:
         by_league = {name: sum(p["league"] == name for p, _ in pairs) for name in LEAGUES}
         print(f"\n{len(pairs)} searches: {by_league}. Shots stored: {counts()}. Nothing was contacted.")
         return 0
-    found = search(pairs, roster, args.per_query)
+    try:
+        found = search(pairs, roster, args.per_query)
+    except youtube.YouTubeError as error:
+        print(f"Search failed: {error}", file=sys.stderr)
+        return 1
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     (OUT_DIR / "candidates.json").write_text(json.dumps(found, indent=2) + "\n")
     for item in found:

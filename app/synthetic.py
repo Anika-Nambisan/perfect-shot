@@ -13,7 +13,8 @@ import numpy as np
 from .events import detect_reps
 from .metrics import FEATURE_KEYS, rep_metrics
 from .pose import PoseSequence
-from .sequence import rep_sequence
+from .realdata import FLAWS, _add_flaw
+from .sequence import CHANNELS, rep_sequence
 
 ANGLES = ("front", "45", "90")
 CAMERA_DEG = {"front": 0.0, "45": 45.0, "90": 90.0}
@@ -25,6 +26,22 @@ BEST_P, WORST_P = 0.65, 0.08
 # How much each flaw lowers the simulated make odds. Assumptions, not findings.
 WEIGHTS = {"elbow_release": 1.0, "knee_dip": 0.6, "alignment": 0.8, "release_height": 1.0, "dip_to_release": 0.6,
            "trajectory_angle": 0.8, "knee_lag": 0.6, "sway": 0.8, "shoulder_release": 0.6, "hitch": 0.8}
+
+MISS_MODES = ("short", "flat", "off_line")
+# How a simulated miss goes wrong. Assumptions we wrote, never measured: no real shot here has a miss type.
+# mode -> {measurement: (side, weight)}; side -1 = below its window, +1 = above, 0 = either. Each adds
+# weight * (distance outside the window / tolerance, at most 3) ** 2 to that mode, on top of MODE_BASE.
+MISS_RULE = {
+    "short": {"knee_dip": (1, 1.0), "knee_lag": (0, 1.0), "hitch": (1, 1.0), "dip_to_release": (1, 0.8),
+              "elbow_release": (-1, 0.5)},   # little leg drive, or power lost on the way up
+    "flat": {"trajectory_angle": (-1, 1.0), "shoulder_release": (-1, 1.0), "release_height": (-1, 1.0),
+             "elbow_release": (-1, 0.5)},    # a low finish or a forward push
+    "off_line": {"alignment": (1, 1.0), "sway": (1, 1.0), "dip_to_release": (-1, 0.5)},  # twist, drift, rush
+}
+MODE_BASE = 0.25  # clean form: all three equally likely
+# Read once, at import: a process running older code must not take a newer file's name for its own cache.
+_SOURCE = b"".join((Path(__file__).parent / name).read_bytes()
+                   for name in ("synthetic.py", "metrics.py", "events.py", "sequence.py", "geometry.py"))
 
 
 @dataclass
@@ -183,29 +200,59 @@ def random_shot(rng) -> Shot:
     return shot
 
 
+def _windows(baseline: dict) -> dict:
+    """{measurement: ((low, high), tolerance)} that the simulator's rules are written against."""
+    windows = {key: (baseline["windows"]["45"][key], info["tolerance"]) for key, info in baseline["metrics"].items()}
+    windows.update({key: (info["window"], info["tolerance"]) for key, info in baseline["mechanics"].items()})
+    return windows
+
+
+def miss_mode_probabilities(features: dict, baseline: dict) -> np.ndarray:
+    """P(short, flat, off line | the shot missed) under MISS_RULE. Depends on the shot only."""
+    windows, scores = _windows(baseline), []
+    for mode in MISS_MODES:
+        score = MODE_BASE
+        for key, (side, weight) in MISS_RULE[mode].items():
+            (low, high), tolerance = windows[key]
+            below, above = low - features[key], features[key] - high
+            outside = max(below, 0) if side < 0 else max(above, 0) if side > 0 else max(below, above, 0)
+            score += weight * min(outside / tolerance, 3.0) ** 2
+        scores.append(score)
+    return np.array(scores) / sum(scores)
+
+
 def true_make_probability(features: dict, baseline: dict) -> float:
     """The written-down assumption: about 65% for clean form, falling toward 8% with flaws.
 
     It depends on the shot, never on where the camera stood.
     """
-    windows = {key: (baseline["windows"]["45"][key], info["tolerance"]) for key, info in baseline["metrics"].items()}
-    windows.update({key: (info["window"], info["tolerance"]) for key, info in baseline["mechanics"].items()})
     penalty = sum(WEIGHTS[key] * (max(low - features[key], features[key] - high, 0) / tolerance) ** 2
-                  for key, ((low, high), tolerance) in windows.items())
+                  for key, ((low, high), tolerance) in _windows(baseline).items())
     return WORST_P + (BEST_P - WORST_P) * float(np.exp(-0.5 * penalty))
 
 
-def generate(baseline: dict, n: int = 16000, seed: int = 7) -> dict:
-    """Simulate n detected shots. Features are noisy; labels come from the noise-free shot."""
+def _draw_modes(rng, made: np.ndarray, chances: np.ndarray) -> np.ndarray:
+    """A miss type (index into MISS_MODES) for each miss, -1 for each make."""
+    drawn = (rng.random(len(made))[:, None] > np.cumsum(chances, axis=1)[:, :-1]).sum(1)
+    return np.where(made == 1, -1, drawn)
+
+
+def generate(baseline: dict, n: int = 12000, seed: int = 7, per_angle: tuple | None = None) -> dict:
+    """Simulate n detected shots. Features are noisy; labels come from the noise-free shot.
+
+    Camera angles take turns, so they are balanced; `per_angle` (counts summing to n) sets them instead.
+    """
     rng = np.random.default_rng(seed)
     holds = np.random.default_rng([seed, 1])  # its own stream, so it leaves the other choices as they were
-    features, sequences, angles, probability = [], [], [], []
+    wanted = list(per_angle) if per_angle else [(n + 2 - i) // 3 for i in range(3)]
+    features, sequences, angles, probability, chances = [], [], [], [], []
     attempts = 0
     while len(features) < n:
         attempts += 1
         if attempts > 3 * n + 50:
             raise RuntimeError("Simulator shots are not being detected")
-        shot, angle = random_shot(rng), ANGLES[rng.integers(3)]
+        open_angles = [i for i in range(3) if wanted[i] > 0]
+        shot, angle = random_shot(rng), ANGLES[open_angles[attempts % len(open_angles)]]
         # Varied so the network sees short and long holds. The make rule below ignores it: no assumption added.
         shot.hold = holds.uniform(0.08, 0.35) if holds.random() < 0.3 else holds.uniform(0.35, 1.0)
         clean = trajectory(shot, angle=angle)
@@ -213,32 +260,96 @@ def generate(baseline: dict, n: int = 16000, seed: int = 7) -> dict:
         noisy = measure(add_tracking_noise(clean, angle, rng, level=rng.uniform(0.5, 1.6)))
         if truth is None or noisy is None:
             continue
+        wanted[ANGLES.index(angle)] -= 1
         probability.append(true_make_probability(truth[0], baseline))
+        chances.append(miss_mode_probabilities(truth[0], baseline))
         features.append([noisy[0][k] for k in FEATURE_KEYS])
         sequences.append(noisy[1])
         angles.append(ANGLES.index(angle))
-    probability = np.array(probability)
+    probability, chances = np.array(probability), np.array(chances)
+    made = (rng.random(n) < probability).astype(np.float32)
     return {
         "features": np.array(features, np.float32), "sequences": np.stack(sequences),
-        "angles": np.array(angles), "probability": probability,
-        "made": (rng.random(n) < probability).astype(np.float32), "attempts": attempts,
+        "angles": np.array(angles), "probability": probability, "made": made,
+        "modes": _draw_modes(rng, made, chances), "mode_probability": chances, "attempts": attempts,
     }
 
 
-def load_or_generate(baseline: dict, n: int, seed: int, cache_dir: Path | None = None) -> dict:
+# Which sequence channel shows each measurement, and whether it is read at the dip (else at release).
+ANCHOR_CHANNELS = {"elbow_release": ("elbow", False), "knee_dip": ("knee", True),
+                   "shoulder_release": ("shoulder", False), "release_height": ("wrist_height", False)}
+CORRECTED_SHARE = 0.75  # of variants start from the real shot brought into the windows
+
+
+def _correct(summary: np.ndarray, motion: np.ndarray, windows: dict, rng) -> None:
+    """Bring every measurement of one shot inside its window, in place, motion included."""
+    ramp = np.linspace(0, 1, motion.shape[1])  # 0 = dip, 1 = release
+    for key, ((low, high), _) in windows.items():
+        at = FEATURE_KEYS.index(key)
+        inset = 0.2 * (high - low)
+        if not low <= summary[at] <= high:
+            moved = float(rng.uniform(low + inset, high - inset) if key != "sway" else high / 2) - summary[at]
+            if key in ANCHOR_CHANNELS:
+                channel, at_dip = ANCHOR_CHANNELS[key]
+                motion[CHANNELS.index(channel)] += moved * (1 - ramp if at_dip else ramp)
+            summary[at] += moved
+
+
+def anchored_shots(baseline: dict, real: dict, n: int, seed: int = 0) -> dict:
+    """n counterfactual variants of real shots (their motion and measurements), labelled by the rules.
+
+    Each real shot is used in turn. Most variants start from it brought into every window (the reverse
+    of a slump), the rest from it as measured; half of either then get one slump flaw, and all a little
+    measurement noise. Labels are drawn from true_make_probability and MISS_RULE applied to the variant,
+    so nothing is labelled from a real outcome, and copies of makes are not all called misses.
+    """
+    rng = np.random.default_rng([seed, 2])
+    windows, at = _windows(baseline), FEATURE_KEYS.index
+    features, sequences, angles, probability, chances = [], [], [], [], []
+    for i in range(n):
+        row = i % len(real["features"])
+        summary, motion = real["features"][row].copy(), real["sequences"][row].copy()
+        angle = int(real["angles"][row])
+        if rng.random() < CORRECTED_SHARE:
+            _correct(summary, motion, windows, rng)
+        if rng.random() < 0.5:
+            _add_flaw(summary, motion, FLAWS[rng.integers(len(FLAWS))], rng)
+        for key, (_, tolerance) in windows.items():
+            summary[at(key)] += rng.normal(0, 0.2 * tolerance)
+        summary[at("sway")] = max(summary[at("sway")], 0) if ANGLES[angle] == "front" else 0.0
+        summary[at("hitch")] = np.clip(summary[at("hitch")], 0, 1)
+        motion[:4] += rng.normal(0, 2.0, (4, 1))
+        named = {key: float(np.nan_to_num(summary[at(key)])) for key in windows}
+        features.append(summary)
+        sequences.append(motion)
+        angles.append(angle)
+        probability.append(true_make_probability(named, baseline))
+        chances.append(miss_mode_probabilities(named, baseline))
+    probability, chances = np.array(probability), np.array(chances)
+    made = (rng.random(n) < probability).astype(np.float32)
+    return {"features": np.array(features, np.float32), "sequences": np.stack(sequences).astype(np.float32),
+            "angles": np.array(angles), "probability": probability, "made": made,
+            "modes": _draw_modes(rng, made, chances), "mode_probability": chances}
+
+
+def load_or_generate(baseline: dict, n: int, seed: int, cache_dir: Path | None = None,
+                     per_angle: tuple | None = None) -> dict:
     """generate(), cached on disk until the windows, size, seed or this code change."""
     if cache_dir is None:
-        return generate(baseline, n, seed)
-    source = b"".join((Path(__file__).parent / name).read_bytes()
-                      for name in ("synthetic.py", "metrics.py", "events.py", "sequence.py", "geometry.py"))
-    key = json.dumps([baseline["windows"], baseline["mechanics"], baseline["metrics"], n, seed], sort_keys=True)
-    path = cache_dir / f"synthetic_{hashlib.sha1(source + key.encode()).hexdigest()[:12]}.npz"
+        return generate(baseline, n, seed, per_angle)
+    key = json.dumps([baseline["windows"], baseline["mechanics"], baseline["metrics"], n, seed, per_angle,
+                      FEATURE_KEYS, CHANNELS], sort_keys=True)
+    path = cache_dir / f"synthetic_{hashlib.sha1(_SOURCE + key.encode()).hexdigest()[:12]}.npz"
     if path.exists():
-        with np.load(path) as saved:
-            data = dict(saved)
-        data["attempts"] = int(data["attempts"])
-        return data
-    data = generate(baseline, n, seed)
+        try:
+            with np.load(path) as saved:
+                data = dict(saved)
+            if data["features"].shape == (n, len(FEATURE_KEYS)) and len(data["modes"]) == n:
+                data["attempts"] = int(data["attempts"])
+                return data
+        except Exception:  # damaged or from another layout: simulate again
+            pass
+    data = generate(baseline, n, seed, per_angle)
     cache_dir.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp.npz")
     np.savez_compressed(temp, **data)

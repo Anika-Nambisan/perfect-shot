@@ -15,7 +15,7 @@ TRAINING_THREADS = max(1, min(2, (os.cpu_count() or 2) - 1))  # leave cores for 
 
 _lock = threading.Lock()
 _state = {"running": False, "again": False, "last": None}
-_installed = {"key": None, "shots": 0}
+_installed = {"key": None, "shots": 0, "samples": None}
 
 
 def enabled() -> bool:
@@ -74,7 +74,8 @@ def _installed_real_shots() -> int:
         if key != _installed["key"]:
             saved = model.load(path)
             shots = 0 if saved is None else saved.info["real_makes"] + saved.info["real_misses"]
-            _installed.update(key=key, shots=shots)
+            _installed.update(key=key, shots=shots,
+                              samples=None if saved is None else saved.info.get("training_samples"))
         return _installed["shots"]
     except FileNotFoundError:
         return 0
@@ -86,4 +87,7 @@ def _installed_real_shots() -> int:
 def status() -> dict:
     with _lock:
         training, last = _state["running"], _state["last"]
-    return {"real_shots": _installed_real_shots(), "training": training, "last": last, "enabled": enabled()}
+    shots = _installed_real_shots()
+    samples = _installed.get("samples") if model.MODEL_PATH.exists() else None
+    total = {"training_samples": samples} if samples else {}
+    return {"real_shots": shots, **total, "training": training, "last": last, "enabled": enabled()}

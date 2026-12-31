@@ -62,9 +62,16 @@ In Claude Code, `/harvest-shots` (or `/harvest-shots WNBA 12`) finds elite-shoot
 ```bash
 .venv/bin/python scripts/train.py
 ```
-Simulates shots (cached in `data/`), trains the ensemble, fine-tunes on any real shots and writes
-`models/eval_report.json`. It keeps the old model if the new one has a worse Brier score (`--force` overrides). The first
+Simulates a 12,000-shot corpus (cached in `data/`), trains the ensemble, fine-tunes on real shots once there are 5+ real
+misses beside makes, and writes `models/shot_model_v4.pt` and `models/eval_report.json`. The app runs this itself if the
+model is missing or does not fit the code. Restart the server after updating the code. It keeps the old model if the new one has a worse Brier score (`--force` overrides). The first
 run takes about a minute.
+
+If YouTube asks to confirm you are not a bot, the app tries the YouTube cookies of Chrome, Safari, then Firefox on
+a Mac (read for that request only, never saved or logged). Set `PERFECT_SHOT_COOKIES_BROWSER` to one browser, or to
+`none` to turn this off. It is always off in Docker, CI and with `PERFECT_SHOT_TRAINING=0`. macOS may ask for your
+keychain password for Chrome, and Safari needs Full Disk Access for the app running the server. While cookies are on,
+anyone who can reach the server fetches videos as you, so turn them off on a shared network.
 
 YouTube's terms restrict downloading. Set `PERFECT_SHOT_YOUTUBE=0` to turn off URL import in the web app
 (recommended for any public deployment).

@@ -1,16 +1,21 @@
 """One video in, one JSON-ready result and an overlay video out."""
 from pathlib import Path
 
+import numpy as np
+
 from . import baseline as baselines
-from . import coach, ingest, overlay
+from . import coach, ingest, overlay, personal as my
+from .angle import detect_angle
 from .metrics import rep_metrics
 from .sequence import rep_sequence
 from .status import joint_status
 
 
 def analyze(source: str, workdir: Path, model, hand="right", angle="45", start=None, end=None,
-            slowmo=1.0, progress=None, lock=None, on_result=None) -> dict:
-    """on_result(result, shots) is called once the shots are scored, before the overlay video exists.
+            slowmo=1.0, progress=None, lock=None, on_result=None, personal=None) -> dict:
+    """angle "auto" is detected from the shots; the result says which view was used.
+
+    on_result(result, shots) is called once the shots are scored, before the overlay video exists.
 
     shots holds one (features, sequence) pair per rep, in order.
     """
@@ -19,7 +24,10 @@ def analyze(source: str, workdir: Path, model, hand="right", angle="45", start=N
         source, workdir, hand, start, end, slowmo, lambda frames: notify("Tracking 3D pose", frames), lock=lock,
         on_stage=notify)
     notify("Scoring form")
-    standards = baselines.load()
+    standards = my.standards(personal, baselines.load())
+    detected = angle == "auto"
+    if detected:
+        angle = video_angle(seq, reps)
     shots = [(rep_metrics(seq, rep, hand), rep_sequence(seq, rep, hand)) for rep in reps]
     assessments = [coach.assess(features, sequence, angle, model, standards) for features, sequence in shots]
     statuses = [joint_status(a) for a in assessments]
@@ -41,9 +49,15 @@ def analyze(source: str, workdir: Path, model, hand="right", angle="45", start=N
                     "similarity": mean("similarity"), "recurring": coach.recurring_flaw(assessments)},
         "model": model.info,
         "angle": angle,
+        "angle_detected": detected,
     }
     if on_result:
         on_result(result, shots)
     notify("Drawing skeleton overlay")
     overlay.render(video, clip_start, clip_end, seq, reps, hand, workdir / "overlay.mp4", slowmo, statuses=statuses)
     return result
+
+
+def video_angle(seq, reps: list) -> str:
+    """The camera view, from dip to release of every shot; from the whole clip if there are none."""
+    return detect_angle(seq.take(np.concatenate([np.arange(r.dip, r.release + 1) for r in reps])) if reps else seq)

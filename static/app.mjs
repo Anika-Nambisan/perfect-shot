@@ -2,6 +2,8 @@
 import { analyseOnDevice, DeviceError } from "./device-run.mjs";
 import { element, onSettingsChange, paint, request, say, settings } from "./settings.mjs";
 import { stopLive } from "./live/live.mjs";
+import { ANGLE_NAMES, personalShots, remember, sync, targetsNote } from "./personal.mjs";
+import { missNote, modelLine, trainedOn } from "./wording.mjs";
 import { createReplay } from "./replay.mjs";
 import { lockValue, toBox, toNormalised } from "./tap.mjs";
 
@@ -24,9 +26,7 @@ async function refreshModel() {
   catch { model = null; }
   const known = Number.isFinite(model?.real_shots);
   $("modelpill").classList.toggle("hidden", !known);
-  if (known) {
-    $("modelpill").textContent = `Model: ${model.real_shots} real ${model.real_shots === 1 ? "shot" : "shots"} learned${model.training ? " · learning…" : ""}`;
-  }
+  if (known) $("modelpill").textContent = modelLine(model);
   $("learned").textContent = known ? $("modelpill").textContent : "";
   showOutcomesCard();
   if (model?.training) modelTimer = setTimeout(refreshModel, 4000);
@@ -97,7 +97,13 @@ const HINTS = {
   front: "Under the Basket: phone at the hoop base, facing you.",
 };
 
+const paintTargets = () => {
+  const angle = settings.mode === "reps" ? settings.angle : null; // Slump-Buster finds the angle itself
+  document.querySelectorAll(".targetsnote").forEach((note) => { note.textContent = targetsNote(angle); });
+};
+
 onSettingsChange(() => {
+  paintTargets();
   refreshModel();
   const live = settings.mode === "reps";
   $("setup").classList.toggle("hidden", !live); // Slump-Buster keeps hand and angle inside its form
@@ -154,6 +160,7 @@ function shotCard(rep, open) {
     element("span", "shrink-0", `${rep.similarity} / 100`), chevron);
   body.append(element("p", "font-semibold", rep.fix.text),
     element("p", "text-xs text-slate", `AI Make Estimate for this shot: ${rep.make_probability}%`),
+    element("p", "text-xs text-slate empty:hidden", missNote(rep)),
     ...measurements(rep));
   clip.append(body);
   panel.append(clip);
@@ -172,11 +179,6 @@ function shotCard(rep, open) {
 const agreement = (spread) => spread <= 5 ? "The AI's models agree closely on this one."
   : spread <= 12 ? "The AI's models differ a little on this one." : "The AI's models disagree, so treat this as a rough guess.";
 
-function sampleNote({ real_makes, real_misses }) {
-  const shots = real_makes + real_misses;
-  return `Learned from ${shots} real ${shots === 1 ? "shot" : "shots"}${shots < 50 ? "; mostly based on your form until 50 real shots" : ""}.`;
-}
-
 function show(data) {
   result = data;
   const first = data.reps[0];
@@ -192,7 +194,9 @@ function show(data) {
   $("replist").classList.toggle("flex", has);
   $("rejected").replaceChildren(...data.rejected.map((r) => element("li", "", `Skipped a shot at ${r.time}s: ${r.reason}`)));
   const model = data.model;
-  $("disclaimer").textContent = `The AI Make Estimate is not a tracked result. Model trained on ${model.synthetic_reps} synthetic reps plus ${model.real_makes} real makes and ${model.real_misses} real misses.`;
+  $("disclaimer").textContent = `The AI Make Estimate is not a tracked result. ${trainedOn(model)}`;
+  $("anglepill").textContent = data.angle_detected && ANGLE_NAMES[data.angle] ? `Detected angle: ${ANGLE_NAMES[data.angle]}` : "";
+  $("anglepill").classList.toggle("hidden", !$("anglepill").textContent);
   showOutcomes(data);
   if (!has) { $("replist").replaceChildren(); return; }
 
@@ -200,7 +204,11 @@ function show(data) {
   $("make").textContent = `${several ? summary.make_probability : first.make_probability}%`;
   $("similarity").textContent = several ? summary.similarity : first.similarity;
   $("scorenote").textContent = several ? `Average of ${data.reps.length} shots` : "";
-  $("samples").textContent = sampleNote(model);
+  $("samples").textContent = trainedOn(model);
+  $("misstype").textContent = missNote(first, several ? data.reps : null);
+  const mine = data.reps.filter((r) => r.targets === "mine").length;
+  $("targetsused").textContent = mine ? "Scored against your made shots" : settings.targets === "mine"
+    ? "Scored against Pro Benchmark: not enough made shots at this angle yet" : "";
   const spread = several ? Math.round(data.reps.reduce((sum, r) => sum + r.uncertainty, 0) / data.reps.length) : first.uncertainty;
   $("spread").textContent = agreement(spread);
   const flaw = several ? summary.recurring : null;
@@ -214,10 +222,11 @@ function show(data) {
 const OUTCOMES = [["make", "Make"], ["miss", "Miss"], ["skip", "Skip"]];
 
 function showOutcomesCard() {
-  const show = Boolean(result?.reps.length) && model?.enabled !== false;
+  const show = Boolean(result?.reps.length);
   $("outcomes").classList.toggle("hidden", !show);
   $("outcomes").classList.toggle("flex", show);
   $("jump").classList.toggle("hidden", !show);
+  $("jump").textContent = `Log outcome ${model?.enabled === false ? "for My Baseline" : "to train model"} ↓`;
 }
 
 $("jump").addEventListener("click", () => {
@@ -226,7 +235,7 @@ $("jump").addEventListener("click", () => {
   $("outcomes").scrollIntoView({ behavior: smooth ? "smooth" : "auto" });
 });
 
-function outcomeRow(job, rep, index) {
+function outcomeRow(job, rep, index, angle) {
   const row = element("div", "flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3");
   const pills = element("div", "pills");
   const error = element("p", "w-full text-sm text-stop empty:hidden", "");
@@ -245,11 +254,15 @@ function outcomeRow(job, rep, index) {
       error.textContent = "";
       [...pills.children].forEach((b) => { b.disabled = true; }); // one save at a time, in order
       try {
-        await request("/api/label", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ job_id: job, rep: index, outcome: value }),
-        });
+        if (model?.enabled !== false) { // a server with training off keeps nothing
+          await request("/api/label", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ job_id: job, rep: index, outcome: value }),
+          });
+        }
         saved = value;
+        remember(angle, rep, value === "make");
+        paintTargets();
       } catch (failure) {
         press(saved);
         error.textContent = failure.message;
@@ -265,7 +278,7 @@ function outcomeRow(job, rep, index) {
 }
 
 function showOutcomes(data) {
-  $("outcomerows").replaceChildren(...data.reps.map((rep, index) => outcomeRow(jobId, rep, index)));
+  $("outcomerows").replaceChildren(...data.reps.map((rep, index) => outcomeRow(jobId, rep, index, data.angle)));
   showOutcomesCard();
 }
 
@@ -391,11 +404,12 @@ $("form").addEventListener("submit", async (event) => {
     return;
   }
   const fields = {
-    hand: settings.hand, angle: settings.angle, lock: file ? lock : null,
+    hand: settings.hand, angle: "auto", lock: file ? lock : null, personal: personalShots(),
     start: body.get("start").trim(), end: body.get("end").trim(), slowmo: Number(body.get("slowmo")),
   };
   body.set("hand", fields.hand);
   body.set("angle", fields.angle);
+  if (fields.personal) body.set("personal", JSON.stringify(fields.personal));
   if (fields.lock) body.set("lock", lockValue(fields.lock));
   say(" "); // phones only allow speech that was first started by a tap
   cancelAnalysis();
@@ -437,3 +451,4 @@ $("form").addEventListener("submit", async (event) => {
 fetch("/api/config").then((r) => r.json()).then((c) => $("youtube").classList.toggle("hidden", !c.youtube));
 $("play").textContent = "Replay with coach";
 paint();
+sync().then(paintTargets); // pick up made shots another browser saved on a private server

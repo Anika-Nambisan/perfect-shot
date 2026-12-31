@@ -34,6 +34,12 @@ SCOUT_FPS = 3.0
 MIN_PARALLEL_FRAMES = 90   # shorter clips are not worth handing to other processes
 WARMUP = 10                # frames each process tracks before its own stretch, to settle
 STEADY_SHARE = 0.8         # the sparse look must see someone this often before the clip is split up
+# One-Euro filter on the 3D joints: heavy when still, light when fast, so the release is not delayed.
+# Set on real clips; lower EURO_BETA flattened peak elbow extension and speed.
+EURO_MIN_CUTOFF = 1.5      # Hz for a still joint
+EURO_BETA = 30.0           # Hz added per metre/second of joint speed
+EURO_SPEED_CUTOFF = 1.0    # Hz, smoothing of that speed
+EURO_MAX_GAP_S = 0.25      # start afresh after a longer gap
 OVERLAP = 5                # frames two neighbouring stretches both report, to check they agree
 JUMP = 2.5                 # torso lengths apart on the same frame that means different people
 TAP_ZOOMS = (0.18, 0.3, 1.0)  # half-height of the looks around a tap, in frame heights
@@ -49,6 +55,11 @@ class PoseSequence:
     vis: np.ndarray    # (N, 33) visibility 0..1
     valid: np.ndarray  # (N,) True where a person was found
     aspect: float = 1.0  # frame width / height, to measure distances in the image
+
+    def take(self, frames) -> "PoseSequence":
+        """Just these frames (a slice or an array of indices)."""
+        return PoseSequence(self.t[frames], self.world[frames], self.image[frames], self.vis[frames],
+                            self.valid[frames], self.aspect)
 
 
 def read_frames(path, start: float | None = None, end: float | None = None,
@@ -432,7 +443,31 @@ def _sequence(frames: list, aspect: float, slowmo: float) -> PoseSequence:
     world, image, vis = (np.asarray([(pose or blank)[k] for _, pose in frames], float) for k in range(3))
     ts = np.asarray([t for t, _ in frames])
     ts = (ts - ts[0]) / slowmo
-    return PoseSequence(ts, world, image, vis, np.asarray([pose is not None for _, pose in frames], bool), aspect)
+    return one_euro(PoseSequence(ts, world, image, vis,
+                                 np.asarray([pose is not None for _, pose in frames], bool), aspect))
+
+
+def one_euro(seq: PoseSequence) -> PoseSequence:
+    """Adaptive low-pass on the world joints, frame to frame. static/live/tracker.mjs does the same."""
+    world = seq.world.copy()
+    value = speed = None
+    last = 0.0
+
+    def share(cutoff, dt):
+        return 1.0 / (1.0 + 1.0 / (2 * np.pi * cutoff * dt))
+
+    for i, t in enumerate(seq.t):
+        if not seq.valid[i]:
+            continue
+        if value is None or not 0 < t - last <= EURO_MAX_GAP_S:
+            value, speed = seq.world[i].copy(), np.zeros_like(seq.world[i])
+        else:
+            dt = t - last
+            speed = speed + share(EURO_SPEED_CUTOFF, dt) * ((seq.world[i] - value) / dt - speed)
+            cutoff = EURO_MIN_CUTOFF + EURO_BETA * np.linalg.norm(speed, axis=1, keepdims=True)
+            value = value + share(cutoff, dt) * (seq.world[i] - value)
+        world[i], last = value, t
+    return replace(seq, world=world)
 
 
 def extract_pose(path, start=None, end=None, slowmo: float = 1.0, progress=None,

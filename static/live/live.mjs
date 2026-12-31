@@ -1,4 +1,5 @@
 // Hands-free rep counting from the selfie camera.
+import { personalShots, remember, targetsNote } from "../personal.mjs";
 import { element, request, say, settings } from "../settings.mjs";
 import { toNormalised } from "../tap.mjs";
 import { heldBall } from "./ball.mjs";
@@ -7,6 +8,7 @@ import { createLandmarkers } from "./pose.mjs";
 import { findBall, MakeJudge, WINDOW_S } from "./rim.mjs";
 import { drawBones } from "./skeleton.mjs";
 import { feedReps, ShooterLock } from "./tracker.mjs";
+import { missNote } from "../wording.mjs";
 
 const FLASH_MS = 2600, LEAVE_MS = 300;
 // Tracking three people costs about 3x as much as one, so only do it while others are in view.
@@ -233,6 +235,7 @@ function record(rep, outcome) {
 
 async function sendResult(rep) {
   if (rep.id === undefined) return; // scoring still in flight; handle() sends it when it lands
+  remember(rep.angle, rep.assessment, rep.result === "make");
   try { await request("/api/rep-result", json({ session_id: rep.session, rep_id: rep.id, result: rep.result })); }
   catch (error) { console.warn(error.message); }
 }
@@ -247,7 +250,7 @@ async function handle(event) {
     if (!event.quiet) say(event.reason); // catches come between shots: show it, do not talk over them
     return;
   }
-  const rep = { number: current.reps.length + 1, session: current.id, result: null, assessment: null };
+  const rep = { number: current.reps.length + 1, session: current.id, angle: current.angle, result: null, assessment: null };
   current.reps.push(rep);
   counter();
   if (current.rim) current.judges.push({ rep, judge: new MakeJudge(current.rim, event.tRelease) });
@@ -257,7 +260,7 @@ async function handle(event) {
   const title = current.target !== "0" ? `Rep ${rep.number} of ${current.target}` : `Rep ${rep.number}`;
   try {
     const scored = await request("/api/score-rep", json({
-      session_id: current.id, hand: current.hand, angle: current.angle, aspect: current.aspect,
+      session_id: current.id, hand: current.hand, angle: current.angle, aspect: current.aspect, personal: current.personal,
       frames: event.frames, dip: event.dip, set_point: event.set_point, release: event.release,
     }));
     rep.id = scored.rep_id;
@@ -270,7 +273,8 @@ async function handle(event) {
     const colour = colourFor(scored.similarity);
     const card = flash([["title", title], [`status status-${colour}`, STATUS[colour]], ["cue", scored.fix.cue],
       ["number", `${scored.similarity}`], ["note", "Form Score"],
-      ["note", `AI Make Estimate ${scored.make_probability}%`]]);
+      ["note", `AI Make Estimate ${scored.make_probability}%`],
+      ...(missNote(scored) ? [["note", missNote(scored)]] : [])]);
     const outOf = element("span", "", " / 100"); // smaller, so the score stays on one line of a phone
     outOf.style.fontSize = "0.35em";
     card.querySelector(".flash-number").append(outOf);
@@ -329,7 +333,7 @@ async function start() {
   say("Get ready"); // phones only allow speech that was first started by a tap
   const current = session = {
     id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(""),
-    hand: settings.hand, angle: settings.angle, target: settings.target,
+    hand: settings.hand, angle: settings.angle, target: settings.target, personal: personalShots(),
     reps: [], judges: [], rim: null, tracking: false, done: false, recurring: null,
     detectors: new Map(), seen: [], checkAt: 0, crowdUntil: 0, ballAt: 0,
     lockOn: new ShooterLock(settings.hand),
@@ -426,6 +430,7 @@ async function finish(goalReached) {
     say(words);
   }
   summary(done, words);
+  document.querySelectorAll(".targetsnote").forEach((note) => { note.textContent = targetsNote(done.angle); });
 }
 
 // ---- summary, with make/miss correction ------------------------------------------------------------
@@ -442,7 +447,7 @@ function summary(done, words) {
     element("p", "text-[17px] text-slate", words),
   );
   if (done.angle === "90" && scored.length) {
-    box.append(element("p", "text-xs text-slate", "Tap a result to correct it. Makes and misses are saved to fine-tune the model."));
+    box.append(element("p", "text-xs text-slate", "Tap a result to correct it. Saved results train the model, and makes count towards My Baseline."));
   }
   for (const rep of done.reps) {
     const row = element("div", "flex min-h-12 items-center justify-between gap-2 border-t border-line pt-3 text-sm");
@@ -455,6 +460,7 @@ function summary(done, words) {
         const next = { make: "miss", miss: "unknown" }[rep.result] ?? "make";
         rep.result = next;
         toggle.textContent = RESULT_LABEL[next];
+        remember(rep.angle, rep.assessment, next === "make");
         try { await request("/api/rep-result", json({ session_id: rep.session, rep_id: rep.id, result: next })); }
         catch (error) { toggle.textContent = error.message; }
       });

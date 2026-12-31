@@ -55,13 +55,13 @@ def test_tracking_noise_is_about_seven_degrees():
 
 def test_network_size(ensemble):
     assert len(ensemble.members) == 3
-    assert sum(p.numel() for p in model.ShotNet().parameters()) == 19569
+    assert sum(p.numel() for p in model.ShotNet().parameters()) == 19569 + 64 * 2 + 64 * 3 + 3  # the miss-type head
 
 
 def test_learned_something_and_reports_it(ensemble):
     results = ensemble.report["synthetic_test"]["ensemble"]
     assert results["roc_auc"] > 0.62 and results["brier"] < 0.24
-    assert sum(results["confusion_matrix"].values()) == results["shots"] == 450
+    assert sum(results["confusion_matrix"].values()) == results["shots"] == 500
     assert "not enough" in ensemble.report["real"]["status"]
 
 
@@ -213,7 +213,8 @@ def test_counterfactuals_stay_with_their_source_and_out_of_the_scores(tmp_path, 
                           cache_dir=tmp_path / "sim")
     assert derived[:5] == [set(range(5)) - {fold} for fold in range(5)]  # never from a held-out clip
     assert trained.report["real"]["shots"] == trained.report["real_without_fine_tuning"]["shots"] == 55
-    assert trained.info == {"synthetic_reps": 560, "real_makes": 45, "real_misses": 10}
+    assert trained.info == {"training_samples": 800, "synthetic_reps": 667, "anchored_reps": 0,
+                            "validation_reps": 133, "real_makes": 45, "real_misses": 10}
     assert trained.report["training"]["counterfactual_misses"] == 45
     assert len(realdata.load(folder)["made"]) == 55
 

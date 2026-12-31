@@ -1,6 +1,6 @@
 // Runs the browser side of on-device analysis: decodes the chosen file frame by frame, finds the poses,
 // and sends only each shot's landmarks to the server to be scored. The video itself never leaves the device.
-import { buildResult, findShots, parseTime, sampleTimes, shotPayload } from "./device.mjs";
+import { buildResult, findShots, parseTime, sampleTimes, shotPayload, videoAngle } from "./device.mjs";
 import { heldBall } from "./live/ball.mjs";
 import { createLandmarkers } from "./live/pose.mjs";
 
@@ -162,9 +162,9 @@ async function send(url, body, signal) {
   }
 }
 
-// options: hand, angle, start and end (as typed), slowmo, lock, signal, onStep(step, text).
+// options: hand, angle ("auto" to have it detected), start and end (as typed), slowmo, lock, signal, onStep(step, text).
 // Returns {result, path, sessionId, start, end}; start and end are seconds of the video.
-export async function analyseOnDevice(file, { hand, angle, start, end, slowmo, lock, signal, onStep }) {
+export async function analyseOnDevice(file, { hand, angle, start, end, slowmo, lock, personal, signal, onStep }) {
   const from = parseTime(start) ?? 0, to = parseTime(end);
   onStep(0, "Opening the video on this device…");
   let samples, aspect, duration, shots;
@@ -185,13 +185,16 @@ export async function analyseOnDevice(file, { hand, angle, start, end, slowmo, l
   const model = await send("/api/warmup", null, signal);
   const session = hex(crypto.getRandomValues(new Uint8Array(16)));
   const clip = { digest: await fingerprint(file), start, end };
+  const view = angle === "auto" ? videoAngle(shots.events) : angle; // one camera: one view for all its shots
   const scored = [];
   for (const event of shots.events.filter((e) => e.status === "rep")) {
-    const body = { session_id: session, hand, angle, aspect, clip, ...shotPayload(event) };
+    const body = { session_id: session, hand, angle: view, aspect, clip, personal, ...shotPayload(event) };
     scored.push({ event, scored: await send("/api/score-rep", body, signal) });
   }
   return {
-    result: buildResult(scored, shots.events, { angle, model, start: from, slowmo, found: shots.found }),
+    result: buildResult(scored, shots.events, {
+      angle: view, angleDetected: angle === "auto", model, start: from, slowmo, found: shots.found,
+    }),
     path: shots.path, sessionId: session, start: from, end: Math.min(to ?? duration, duration),
   };
 }

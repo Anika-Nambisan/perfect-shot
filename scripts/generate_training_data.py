@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT))
 from app import baseline, synthetic  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--n", type=int, default=16000)
+parser.add_argument("--n", type=int, default=12000)
 parser.add_argument("--seed", type=int, default=7)
 args = parser.parse_args()
 

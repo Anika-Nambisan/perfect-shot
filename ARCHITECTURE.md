@@ -72,6 +72,19 @@ them much less than 2D pixel angles would. It is still an estimate from one came
 Raw points jitter. Each frame is replaced by a weighted average of its neighbours: a bell curve in *time*
 (about 40 ms wide) multiplied by how confident MediaPipe was. Gaps under 0.25 s are filled.
 
+Before that, tracked joints pass through a **One-Euro filter** (`pose.one_euro`, and `OneEuro` in
+`static/live/tracker.mjs`): a frame-to-frame low-pass whose cutoff is 1.5 Hz plus 30 Hz per m/s of joint speed, so it
+steadies a still joint and barely touches a fast one. On the clips it was tuned on, shot events stayed within one
+15 FPS frame, peak elbow extension within 0.3° and the same shots were found. The gain is small: frame-to-frame joint
+acceleration fell about 12%.
+
+### Camera view
+Slump-Buster does not ask for the view. `app/angle.py` (and `static/live/angle.mjs`) takes `atan2(|dz|, |dx|)` of the
+shoulder and hip lines, on frames from dip to release with a hand above its shoulder, and takes the median: under 30°
+is Under the Basket, 50° or more is 90° Side, otherwise 45°. The result carries `angle` and `angle_detected`. The
+thresholds were set on a handful of clips and have not been tested on others. A view from behind is often read as 45°
+or 90°. Live Rep-Counter keeps its picker.
+
 ### Angle at a joint
 For joint B between points A and C: `angle = arccos( (A-B)·(C-B) / (|A-B| |C-B|) )`. A straight limb is 180°.
 
@@ -150,12 +163,24 @@ blended with the original: `weight = n / (n + 10)`. One rep moves a window 9% of
 **Deltas** are the distance to the nearest window edge (0 inside). Each metric scores
 `100 · exp(-½ (delta / tolerance)²)`, and the **similarity score** is the average of the five.
 
+## My Baseline
+The Quick setup toggle swaps the pro windows for the player's own (`app/personal.py`). The browser keeps the
+measurements of shots marked or judged as makes (`static/personal.mjs`) and sends them with each shot to be scored.
+An angle needs 8 made shots (the latest 50 count); until then it uses the pro windows. A window is the median of the
+made shots plus or minus half their 10th-90th percentile spread, never narrower than about 10° for elbow and knee
+(8° for twist), since one camera's readings differ by several degrees between identical shots, and never wider than
+twice the metric's tolerance each way. It covers the five form measurements, not the shot mechanics. It changes
+coaching and the Form Score only: the make model is not trained on it, and the make estimate is still calibrated
+against the pro windows. A private server mirrors the shots to `config/user_baseline.json` (not in git); with
+training turned off the server neither reads nor writes it, and they stay in the browser.
+
 ## The neural network
 
 ```
 6 x 24 sequence -> Conv1d(16, width 5) -> GELU -> Conv1d(32, width 3) -> GELU -> pool into thirds (96) --+
 18 summary inputs -> Linear(32) -> GELU ---------------------------------------------------------------+-> 128
-128 -> Linear(64) -> LayerNorm -> GELU -> Dropout -> residual block (64-64) -> LayerNorm -> Linear(1) -> sigmoid
+128 -> Linear(64) -> LayerNorm -> GELU -> Dropout -> residual block (64-64) -> LayerNorm -> Linear(1) -> sigmoid          (make)
+                                                               \-> LayerNorm -> Linear(3) -> softmax  (miss type)
 ```
 * **Inputs:** 15 measurements plus three camera-angle flags. Each has its median subtracted and is divided by its
   interquartile range (both from the simulated training shots and saved with the model), and is held within ±8. The
@@ -165,7 +190,7 @@ blended with the original: `weight = n / (n + 10)`. One rep moves a window 9% of
 * **GELU:** a smooth version of "keep positives, drop negatives".
 * **LayerNorm** keeps the numbers in a steady range. **Dropout** switches off 20% of units while training so the
   network cannot lean on any one. A **residual block** adds its output to its input, so it only learns a correction.
-* **Size:** 19,569 learned numbers per network.
+* **Size:** 19,892 learned numbers per network.
 * **Ensemble:** three networks with different random starts. The AI Make Estimate is built on their average; the page says in
   words how far apart they are. It is not a confidence interval about your real shooting.
 * **Calibration:** one "temperature" divides the outputs, chosen so that probabilities match simulated outcomes.
@@ -176,11 +201,33 @@ blended with the original: `weight = n / (n + 10)`. One rep moves a window 9% of
   Focal loss is not a proper scoring rule, so `eval_report.json` records the Brier score and calibration error on
   simulated shots after fine-tuning too.
 
+### Which way a miss would go
+A second head gives `short`, `flat` and `off_line` probabilities, conditional on a miss. **No real shot has a miss-type
+label.** The targets come from a rule we wrote (`MISS_RULE` in `app/synthetic.py`), applied to the noise-free simulated
+shot: each mode scores 0.25 plus the squared distance outside the window (in tolerances, at most 3) of its causes, and
+the type of each simulated miss is drawn in proportion.
+
+| Mode | Causes in the rule |
+|---|---|
+| Short (power) | knees too straight at the dip, leg drive out of time, arm hitch, slow release, short elbow extension |
+| Flat (arc) | flat wrist path, low elbow lift, low release height, short elbow extension |
+| Off line (direction) | shoulder-hip twist, sideways sway, rushed release |
+
+The app names a miss type only if it has 45% or more and a measured delta on the matching side supports it, so clean form
+gets none. It then picks the #1 cue among those measurements. A follow-through under 0.2 s and a mostly forward drive
+ratio add a sentence to the cue; neither is part of the rules.
+
 ### Training data, and what "make %" means
 There is no public dataset of these measurements with outcomes. `app/synthetic.py` simulates whole 3D joint
 trajectories with failure modes (arm hitch with late legs, sideways sway, flat release, rushed or slow timing, low
 elbow extension, stiff or deep legs, twisted shoulders), adds frame-correlated jitter of roughly 7° (worst in depth),
 and runs them through the same detector and feature code as real video.
+
+The corpus is 12,000 shots: 10,000 for training and 2,000 for validation (early stopping and temperature), with the three
+camera angles balanced. A further 2,000 are only for testing. When there are real shots, 1,800 of the training shots are
+variants of them (`anchored_shots`): most are first brought into every window, half get a slump flaw, and each is labelled
+by the two rules, never by the real outcome. With 50+ labelled real shots, only benchmark shots are used this way, so
+that scored shots stay unseen.
 
 Outcomes follow a rule we wrote: about 65% makes for clean form, falling toward 8% with flaws, judged on the
 noise-free shot. **Until real shots are added, the network has only learned that rule.** Its output is a form score
@@ -199,21 +246,21 @@ other. It is not a measured make rate, and no accuracy is claimed for it. The ev
 retraining gate score the network itself, not this blend. "Model disagreement" is also the network's own.
 
 ### Validation results
-From `models/eval_report.json`, on 2,400 simulated shots not used in training (seed 7):
+From `models/eval_report.json`, on 2,000 simulated shots not used in training:
 
 | Model | Accuracy | ROC-AUC | Brier (lower is better) |
 |---|---|---|---|
-| Ensemble (this design), before fine-tuning | 0.645 | 0.666 | 0.224 |
-| Ensemble as installed, fine-tuned on 26 real makes | 0.628 | 0.662 | 0.230 |
-| Same inputs, no CNN (one network) | 0.636 | 0.661 | 0.225 |
-| Previous small model | 0.628 | 0.653 | 0.228 |
-| Best possible on this simulator | 0.654 | 0.692 | 0.216 |
-| Always guess "miss" | 0.495 | 0.500 | |
+| Ensemble (installed) | 0.642 | 0.685 | 0.219 |
+| Same inputs, no CNN (one network) | 0.646 | 0.683 | 0.219 |
+| Previous small model | 0.629 | 0.660 | 0.225 |
+| Best possible on this simulator | 0.666 | 0.695 | 0.214 |
+| Always guess "miss" | 0.499 | 0.500 | |
 
-Confusion matrix of the ensemble before fine-tuning at a 50% threshold: 961 makes called make, 250 makes called miss,
-602 misses called make, 587 misses called miss. Scores are modest by design: outcomes are random draws with at most a
-65% make chance. The simulator's make rule ignores the follow-through hold and drive ratio, so these numbers cannot
-show whether either helps.
+Confusion matrix at a 50% threshold: 816 makes called make, 186 makes called miss,
+529 misses called make, 469 misses called miss. Scores are modest by design: outcomes are random draws with at most a
+65% make chance. The miss type is right for 55% of simulated misses (always the commonest: 36%; best possible:
+58%). The same model without the real-shot variants had a slightly lower test Brier (0.218), and it rates the
+real shots, which are all makes or benchmarks, somewhat less badly: the variants have not been shown to help.
 
 A paired bootstrap on the earlier 13-input model (not repeated since) found:
 * Against the previous model, the Brier improvement is small but real (+0.004, 95% interval 0.002 to 0.007). The
@@ -228,6 +275,8 @@ A paired bootstrap on the earlier 13-input model (not repeated since) found:
 `scripts/ingest_youtube.py --label make|miss` saves each shot's sequence and measurements to `data/real_shots/`
 (one file per clip; ingesting a clip again replaces it). Training pre-trains on simulated shots, then fine-tunes each
 network on the real ones at a small learning rate, mixed with simulated shots so it does not forget the basics.
+Fine-tuning waits for **5 real misses** beside the makes: makes alone would only push every probability up. Until then
+the model has learned no real outcome, and the count shown is 0. The Brier gate judges the final weights.
 Poorly visible shots count less.
 
 Each NBA or WNBA make is also paired with a **counterfactual miss**: the same rep with one of a dropped elbow

@@ -12,7 +12,8 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
 
 from . import baseline as baselines
-from . import coach, ingest, labels, realdata, retrain, status
+from . import coach, ingest, labels, personal, realdata, retrain, status
+from .angle import detect_angle
 from .baseline import ANGLES
 from .events import Rep
 from .metrics import rep_metrics
@@ -49,6 +50,7 @@ class Shot(BaseModel):
     set_point: int
     release: int
     clip: Clip | None = None
+    personal: dict | None = None  # made shots for My Baseline, see app/personal.py
 
 
 class Outcome(BaseModel):
@@ -82,7 +84,7 @@ def build_router(get_model) -> APIRouter:
 
     @router.post("/score-rep")
     def score_rep(shot: Shot):
-        if shot.hand not in ("right", "left") or shot.angle not in ANGLES:
+        if shot.hand not in ("right", "left") or shot.angle not in (*ANGLES, "auto"):
             raise HTTPException(422, "Unknown hand or camera angle")
         if not re.fullmatch(r"[0-9a-f]{8,64}", shot.session_id):
             raise HTTPException(422, "Bad session id")
@@ -99,11 +101,17 @@ def build_router(get_model) -> APIRouter:
         rep = Rep(1, shot.dip, shot.set_point, shot.release,
                   float(seq.t[shot.dip]), float(seq.t[shot.set_point]), float(seq.t[shot.release]))
         features, motion = rep_metrics(seq, rep, shot.hand), rep_sequence(seq, rep, shot.hand)
-        assessment = coach.assess(features, motion, shot.angle, get_model(), baselines.load())
+        angle, detected = shot.angle, shot.angle == "auto"
+        if detected:
+            with lock:  # one camera: later shots of a session keep its first view
+                earlier = sessions.get(shot.session_id)
+            angle = earlier["angle"] if earlier else detect_angle(seq.take(slice(shot.dip, shot.release + 1)))
+        assessment = coach.assess(features, motion, angle, get_model(),
+                                  personal.standards(shot.personal, baselines.load()))
         with lock:
             session = sessions.setdefault(shot.session_id,
-                                          {"angle": shot.angle, "reps": [], "source_key": key, "labels": {}})
-            if session["source_key"] != key or (key and session["angle"] != shot.angle):
+                                          {"angle": angle, "reps": [], "source_key": key, "labels": {}})
+            if session["source_key"] != key or (key and session["angle"] != angle):
                 raise HTTPException(409, "This session belongs to another video or setup")
             sessions.move_to_end(shot.session_id)
             while len(sessions) > MAX_SESSIONS:
@@ -113,7 +121,8 @@ def build_router(get_model) -> APIRouter:
             session["reps"].append({"shot": (features, motion), "assessment": assessment, "result": None})
             rep_id = len(session["reps"]) - 1
             recurring = coach.recurring_flaw([r["assessment"] for r in session["reps"]])
-        return {"rep_id": rep_id, "recurring": recurring, "joints": status.joint_status(assessment), **assessment}
+        return {"rep_id": rep_id, "recurring": recurring, "joints": status.joint_status(assessment), **assessment,
+                "angle": angle, "angle_detected": detected}
 
     @router.post("/rep-result")
     def rep_result(outcome: Outcome, background_tasks: BackgroundTasks):

@@ -8,11 +8,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import imageio_ffmpeg
-import yt_dlp
 from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
 from yt_dlp.utils import download_range_func
 
-from . import clipcache
+from . import clipcache, youtube
 from .events import detect
 from .pose import MAX_FPS, MAX_SIDE, extract_pose
 
@@ -149,8 +148,7 @@ def fetch(url: str, folder: Path, start: float | None, end: float | None, on_per
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     try:
-        with yt_dlp.YoutubeDL(options) as ydl:
-            ydl.download([url])
+        youtube.run(options, lambda ydl: ydl.download([url]))
     finally:
         done.set()
         watcher.join()

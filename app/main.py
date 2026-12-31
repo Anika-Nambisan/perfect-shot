@@ -15,7 +15,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import ingest, labels, model as models, pipeline, pose
+from . import ingest, labels, model as models, personal as my, pipeline, pose
 from .baseline import ANGLES
 from .live import build_router
 from .pose import MODEL_PATH as POSE_MODEL
@@ -99,7 +99,7 @@ def run_job(job_id: str, source: str, options: dict) -> None:
     def ready(result, shots):
         """Scores are in: show them now, while the replay video is still being drawn."""
         result["video_url"] = f"/api/jobs/{job_id}/video"
-        job.update(shots=shots, angle=options["angle"], source_key=key, labels={}, result=result,
+        job.update(shots=shots, angle=result["angle"], source_key=key, labels={}, result=result,
                    video="rendering")
         job["status"] = "done"  # last, so a poll never sees "done" without the rest
 
@@ -144,9 +144,9 @@ def config():
 @app.post("/api/analyze")
 def analyze(file: UploadFile | None = File(None), youtube_url: str = Form(""), start: str = Form(""),
             end: str = Form(""), hand: str = Form("right"), angle: str = Form("45"), slowmo: float = Form(1.0),
-            lock: str = Form("")):
+            lock: str = Form(""), personal: str = Form("")):
     url = youtube_url.strip()
-    if hand not in ("right", "left") or angle not in ANGLES:
+    if hand not in ("right", "left") or angle not in (*ANGLES, "auto"):
         raise HTTPException(422, "Unknown hand or camera angle")
     if not 1 <= slowmo <= 16:
         raise HTTPException(422, "Slow-motion factor must be between 1 and 16")
@@ -175,7 +175,8 @@ def analyze(file: UploadFile | None = File(None), youtube_url: str = Form(""), s
                     discard(job_id)
                     raise HTTPException(413, "Video is larger than 500 MB")
                 handle.write(chunk)
-    options = {"hand": hand, "angle": angle, "start": start, "end": end, "slowmo": slowmo, "lock": tapped}
+    options = {"hand": hand, "angle": angle, "start": start, "end": end, "slowmo": slowmo, "lock": tapped,
+               "personal": my.parse(personal)}
     worker.submit(run_job, job_id, source, options)
     return {"job_id": job_id}
 
@@ -205,6 +206,7 @@ def pose_model():
 
 live_router = build_router(lambda: current_model())
 app.include_router(live_router)
+app.include_router(my.build_router())
 # Labels are for server jobs, and for clips analysed on the device (their session id stands in for a job id).
 app.include_router(labels.build_router(
     lambda job_id: jobs[job_id] if "shots" in jobs.get(job_id, {}) else live_router.clip_job(job_id)))

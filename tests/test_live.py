@@ -245,3 +245,14 @@ def test_only_video_sessions_take_labels(server, monkeypatch):
 @pytest.mark.parametrize("clip", [{"digest": "../etc"}, {"digest": "ab" * 20, "start": "soon"}, {}])
 def test_bad_clips_are_refused(server, clip):
     assert client.post("/api/score-rep", json=payload(clip=clip)).status_code == 422
+
+
+def test_a_shot_with_the_angle_left_to_the_server(server):
+    session = "88" * 16
+    first = client.post("/api/score-rep", json=payload(angle="auto", session=session, clip=CLIP))
+    assert first.status_code == 200, first.text
+    first = first.json()
+    assert first["angle"] in ("front", "45", "90") and first["angle_detected"] is True
+    again = client.post("/api/score-rep", json=payload(angle="auto", session=session, clip=CLIP)).json()
+    assert again["angle"] == first["angle"]  # one video, one view
+    assert client.post("/api/score-rep", json=payload(angle="45", session="99" * 16)).json()["angle_detected"] is False

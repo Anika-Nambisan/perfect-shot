@@ -29,8 +29,9 @@ def compare(metrics: dict, angle: str, baseline: dict) -> dict:
         low, high = baseline["windows"][angle][key]
         value = metrics[key]
         delta = value - low if value < low else value - high if value > high else 0.0
+        source = baseline.get("sources", {}).get(angle, info["source"])  # "your made shots" for My Baseline
         rows[key] = {
-            "label": info["label"], "unit": info["unit"], "source": info["source"],
+            "label": info["label"], "unit": info["unit"], "source": source,
             "value": value, "window": [low, high], "delta": round(delta, 3),
             "score": round(100 * float(np.exp(-0.5 * (delta / info["tolerance"]) ** 2)), 1),
         }
