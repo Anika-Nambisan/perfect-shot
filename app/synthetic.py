@@ -107,7 +107,11 @@ def trajectory(shot: Shot, hand: str = "right", angle: str = "45", dip: float = 
     yaw = np.radians(CAMERA_DEG[angle])
     drift = shot.sway * 0.5 * _step((t - dip) / shot.rise)
     across = w[..., 0] * np.cos(yaw) + w[..., 2] * np.sin(yaw) + (drift * np.cos(yaw))[:, None]
-    image = np.stack([0.5 + 0.3 * across, 0.55 + 0.3 * w[..., 1]], axis=-1)
+    # Vertically the feet stay on the floor until a small jump into the release, as the detector expects.
+    feet = w[:, 28, 1]
+    jump = 0.12 * _step((t - (release - 0.2)) / 0.2)
+    down = w[..., 1] + (feet.max() - feet - jump)[:, None]
+    image = np.stack([0.5 + 0.3 * across, 0.55 + 0.3 * down], axis=-1)
     return PoseSequence(t, w, image, np.ones((n, 33)), np.ones(n, bool))
 
 

@@ -124,22 +124,16 @@ def test_make_tracker_logic():
 
 
 @pytest.mark.parametrize("fps", [20, 30, 60])
-def test_shot_with_no_knee_bend_is_still_scored(server, fps):
-    """The legs never load (knees narrowest as they leave the ground), so there is no real dip."""
+def test_arm_motion_with_no_leg_drive_is_turned_down_once(server, fps):
     seq = make_shots(dips=(1.5,), dip_knee=175, fps=fps)
-    release = int((seq.t <= 2.15).sum())
-    for hip, knee, ankle in ((23, 25, 27), (24, 26, 28)):  # tuck the legs just as the ball goes
-        seq.world[release:release + 8, ankle, 2] += 0.08
     events = live(seq)
-    assert [e["status"] for e in events] == ["rep"]
-    event = events[0]
-    assert 0 <= event["dip"] <= event["set_point"] <= event["release"] and event["dip"] < event["release"]
-    _, reps, _ = detect(seq)
-    assert len(reps) == 1 and reps[0].t_release - reps[0].t_dip >= 0.149
-    start = next(i for i, t in enumerate(seq.t) if t >= event["tDip"] - 0.6 - 1e-9)
+    assert [e["status"] for e in events] == ["rejected"] and "leg drive" in events[0]["reason"]
+    _, reps, rejected = detect(seq)
+    assert not reps and len(rejected) == 1
+    # a shot with no knee bend that reaches the server anyway is still scored
     body = {"session_id": "33333333", "hand": "right", "angle": "45", "aspect": 0.5625,
-            "frames": frames(seq)[start:start + event["frames"]],
-            **{k: event[k] for k in ("dip", "set_point", "release")}}
+            "frames": frames(seq)[int(fps):int(2.5 * fps)],
+            "dip": int(0.5 * fps), "set_point": int(0.8 * fps), "release": int(1.15 * fps)}
     assert client.post("/api/score-rep", json=body).status_code == 200
 
 

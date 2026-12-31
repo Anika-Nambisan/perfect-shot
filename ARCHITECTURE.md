@@ -91,6 +91,11 @@ MediaPipe cannot see the ball, so everything is inferred from the body.
 
 A shot is skipped, with a reason shown, if the arm or legs were hidden or the clip starts mid-shot.
 
+It is also skipped when the legs did not drive it: the hips climb less than 0.15 torso heights in the picture and the
+knees straighten less than 30° from the dip. That turns down catching a pass and showing the arm motion, and starts no
+cooldown, so the shot after a catch still counts. Either sign is enough because hip rise needs a still camera. The ball
+leaving the hand is not checked, and a shot taken with almost no leg bend and no hop is turned down too.
+
 ### The five measurements
 
 | Metric | Definition |

@@ -3,6 +3,9 @@
 export const COOLDOWN_S = 2.5;
 const DIP_LOOKBACK_S = 1.5, MIN_DRIVE_S = 0.15, RELEASE_SEARCH_S = 1.5, MIN_EXTENSION_SPEED = 90;
 const MIN_RELEASE_ELBOW = 130, MIN_VISIBILITY = 0.5;
+// A shot is driven by the legs (see app/events.py).
+const MIN_HIP_RISE = 0.15, MIN_KNEE_EXTENSION = 30, FOLLOW_S = 0.3;
+const NO_DRIVE = "No leg drive: looks like a catch or a practice motion";
 const SIGMA_S = 0.04, MAX_GAP_S = 0.25, BUFFER_S = 6;
 const CONFIRM_S = 0.45; // wait this long after the fastest frame, so the release is final
 const SEND_BEFORE_S = 0.6, SEND_AFTER_S = 0.35;
@@ -31,18 +34,20 @@ export function smooth(frames) {
     if (!frame.valid && !(before && after)) return frames[i];
     let weights = near.map((f) => (f.valid ? Math.exp(-0.5 * ((f.t - frame.t) / SIGMA_S) ** 2) : 0));
     if (weights.reduce((s, w) => s + w, 0) < 1e-12) weights = near.map((f) => (f.valid ? 1 : 0));
-    const world = frame.world.slice(), vis = frame.vis.slice();
+    const world = frame.world.slice(), vis = frame.vis.slice(), image = frame.image.slice();
     for (const j of JOINTS) {
-      let total = 0; const sum = [0, 0, 0];
+      let total = 0; const sum = [0, 0, 0], seen = [0, 0];
       near.forEach((f, k) => {
         const w = weights[k] * Math.max(f.vis[j], 0.05);
         total += w;
         for (let axis = 0; axis < 3; axis++) sum[axis] += w * f.world[j][axis];
+        for (let axis = 0; axis < 2; axis++) seen[axis] += w * f.image[j][axis];
       });
       world[j] = sum.map((x) => x / total);
+      image[j] = seen.map((x) => x / total);
       if (!frame.valid) vis[j] = near.reduce((s, f, k) => s + weights[k] * f.vis[j], 0) / weights.reduce((s, w) => s + w, 0);
     }
-    return { ...frame, world, vis, valid: true };
+    return { ...frame, world, image, vis, valid: true };
   });
 }
 
@@ -73,8 +78,10 @@ function gradient(values, t) {
 
 export function signals(frames, hand) {
   const t = frames.map((f) => f.t), valid = frames.map((f) => f.valid), side = SIDE[hand];
-  const overHead = [], overShoulder = [], elbow = [], knee = [];
-  for (const { world: w, vis } of frames) {
+  const overHead = [], overShoulder = [], elbow = [], knee = [], hipY = [], shoulderY = [];
+  for (const { world: w, image, vis } of frames) {
+    hipY.push((image[23][1] + image[24][1]) / 2);
+    shoulderY.push((image[11][1] + image[12][1]) / 2);
     const up = unit(sub(mid(w[11], w[12]), mid(w[23], w[24])));
     overHead.push(dot(sub(w[side.wrist], w[NOSE]), up));
     overShoulder.push(dot(sub(w[side.wrist], w[side.shoulder]), up));
@@ -87,7 +94,10 @@ export function signals(frames, hand) {
     }
     knee.push(sum / total);
   }
-  return { t, valid, overHead, overShoulder, elbow: interpolate(t, elbow, valid), knee: interpolate(t, knee, valid) };
+  const filled = (values) => interpolate(t, values, valid);
+  return {
+    t, valid, overHead, overShoulder, elbow: filled(elbow), knee: filled(knee), hipY: filled(hipY), shoulderY: filled(shoulderY),
+  };
 }
 
 function segments(t, mask, maxGap = 0.2) {
@@ -104,6 +114,18 @@ function segments(t, mask, maxGap = 0.2) {
 const argBest = (indices, score) => indices.reduce((best, i) => (score(i) > score(best) ? i : best), indices[0]);
 const range = (a, b) => Array.from({ length: Math.max(b - a + 1, 0) }, (_, i) => a + i);
 
+const median = (values) => {
+  const sorted = [...values].sort((a, b) => a - b), at = (sorted.length - 1) / 2;
+  return (sorted[Math.floor(at)] + sorted[Math.ceil(at)]) / 2;
+};
+
+function legDrive({ t, valid, knee, hipY, shoulderY }, dip, release) {
+  const after = range(dip, t.length - 1).filter((i) => valid[i] && t[i] <= t[release] + FOLLOW_S);
+  const torso = Math.max(median(after.map((i) => Math.abs(hipY[i] - shoulderY[i]))), 1e-6);
+  const rise = (hipY[dip] - Math.min(...after.map((i) => hipY[i]))) / torso;
+  return rise >= MIN_HIP_RISE || Math.max(...after.map((i) => knee[i])) - knee[dip] >= MIN_KNEE_EXTENSION;
+}
+
 function visibilityProblem(frames, hand, dip, release) {
   const side = SIDE[hand];
   if (Math.min(...[side.shoulder, side.elbow, side.wrist].map((j) => frames[release].vis[j])) < MIN_VISIBILITY)
@@ -117,6 +139,7 @@ export class RepDetector {
     this.hand = hand;
     this.frames = [];
     this.lastRelease = -Infinity;
+    this.ignored = -Infinity; // the last arm raise turned down for having no leg drive
   }
 
   // frame: {t, valid, world: 33x[x,y,z], image: 33x[x,y], vis: 33}. Returns an event or null.
@@ -134,12 +157,13 @@ export class RepDetector {
   find(now) {
     if (this.frames.length < 5) return null;
     const clean = smooth(this.frames);
-    const { t, valid, overHead, overShoulder, elbow, knee } = signals(clean, this.hand);
+    const sig = signals(clean, this.hand);
+    const { t, valid, overHead, overShoulder, elbow, knee } = sig;
     const speed = gradient(elbow, t);
     const above = t.map((_, i) => valid[i] && overHead[i] > 0);
 
     for (const [first, last] of segments(t, above)) {
-      if (t[first] - this.lastRelease < COOLDOWN_S) continue;
+      if (t[first] - this.lastRelease < COOLDOWN_S || t[first] <= this.ignored) continue;
       const span = range(first, last).filter((i) => above[i] && t[i] - t[first] <= RELEASE_SEARCH_S);
       const fastest = argBest(span, (i) => speed[i]);
       if (speed[fastest] < MIN_EXTENSION_SPEED || now - t[fastest] < CONFIRM_S) continue;
@@ -150,10 +174,15 @@ export class RepDetector {
 
       const from = Math.max(t[release] - DIP_LOOKBACK_S, this.lastRelease);
       const window = range(0, release).filter((i) => t[i] >= from && t[i] <= t[release] - MIN_DRIVE_S && valid[i]);
-      this.lastRelease = t[release];
       const lowest = Math.min(...window.map((i) => knee[i]));
       const dip = window.filter((i) => knee[i] <= lowest + 2).pop() ?? 0;
       const problem = dip === 0 ? "Start a moment before your dip" : visibilityProblem(clean, this.hand, dip, release);
+      if (!problem && !legDrive(sig, dip, release)) {
+        if (now - t[release] < FOLLOW_S) continue; // the legs may not have finished
+        this.ignored = t[release]; // no cooldown: a shot often follows a catch straight away
+        return { status: "rejected", reason: NO_DRIVE, quiet: true, tRelease: t[release] };
+      }
+      this.lastRelease = t[release];
       if (problem) return { status: "rejected", reason: problem, tRelease: t[release] };
 
       const rising = range(dip, release);

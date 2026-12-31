@@ -244,7 +244,7 @@ async function handle(event) {
   const current = session;
   if (event.status === "rejected") {
     flash([["status status-grey", "Not counted"], ["cue", event.reason]], 2000);
-    say(event.reason);
+    if (!event.quiet) say(event.reason); // catches come between shots: show it, do not talk over them
     return;
   }
   const rep = { number: current.reps.length + 1, session: current.id, result: null, assessment: null };

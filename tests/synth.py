@@ -24,7 +24,7 @@ def _dir(elevation_deg):
 
 
 def make_shots(dips=(1.0,), fps=30.0, hand="right", release_elbow=170.0, dip_knee=105.0,
-               noise=0.0, seed=0) -> PoseSequence:
+               noise=0.0, seed=0, hop=None) -> PoseSequence:
     t = np.arange(0, dips[-1] + 2.5, 1 / fps)
     knee_k, elbow_k, arm_k = [(0.0, 175)], [(0.0, 90)], [(0.0, 20)]
     for d in dips:
@@ -36,6 +36,7 @@ def make_shots(dips=(1.0,), fps=30.0, hand="right", release_elbow=170.0, dip_kne
 
     n = len(t)
     w = np.zeros((n, 33, 3))
+    jump = np.zeros(n) if hop is None else _track(t, hop)
     up = np.array([0.0, -1.0, 0.0])
     w[:, 0] = 0.75 * up
     bend = (180 - knee) / 2
@@ -51,7 +52,9 @@ def make_shots(dips=(1.0,), fps=30.0, hand="right", release_elbow=170.0, dip_kne
         e = elbow if shooting else np.full(n, 150.0)
         w[:, el] = w[:, sh] + 0.30 * _dir(a)
         w[:, wr] = w[:, el] + 0.27 * _dir(a + 180 - e)
+    feet = w[:, 28, 1].copy()  # in the picture the feet stay on the floor, so bent knees lower the hips
     if noise:
         w += np.random.default_rng(seed).normal(0, noise, w.shape)
-    image = np.stack([0.5 + w[..., 0] * 0.3, 0.55 + w[..., 1] * 0.3], axis=-1)
+    height = w[..., 1] + (feet.max() - feet - jump)[:, None]
+    image = np.stack([0.5 + w[..., 0] * 0.3, 0.55 + height * 0.3], axis=-1)
     return PoseSequence(t, w, image, np.ones((n, 33)), np.ones(n, bool))

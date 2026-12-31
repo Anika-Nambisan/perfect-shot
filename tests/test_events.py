@@ -61,3 +61,31 @@ def test_no_person():
     seq = make_shots()
     seq.valid[:] = False
     assert detect(seq)[1] == []
+
+
+@pytest.mark.parametrize("knee", [175, 165])
+def test_arm_motion_without_leg_drive_is_not_a_shot(knee):
+    """A catch, a pump fake from standing, or showing the motion."""
+    _, reps, rejected = detect(make_shots(dips=(1.5,), dip_knee=knee))
+    assert not reps and "leg drive" in rejected[0].reason
+
+
+def test_shallow_dip_still_counts():
+    _, reps, _ = detect(make_shots(dips=(1.5,), dip_knee=140))
+    assert len(reps) == 1
+
+
+def test_a_jump_counts_even_with_straight_knees():
+    _, reps, _ = detect(make_shots(dips=(1.5,), dip_knee=165, hop=[(1.9, 0.0), (2.15, 0.2), (2.5, 0.0)]))
+    assert len(reps) == 1
+
+
+def test_a_shot_right_after_a_catch_counts():
+    catch = make_shots(dips=(1.5,), dip_knee=175)
+    seq = make_shots(dips=(1.5, 3.5))
+    first = seq.t < 2.9
+    for name in ("world", "image"):
+        getattr(seq, name)[first] = getattr(catch, name)[: first.sum()]
+    # the shot releases within the cooldown of the catch
+    _, reps, rejected = detect(seq)
+    assert len(reps) == 1 and reps[0].t_release > 3.5 and len(rejected) == 1

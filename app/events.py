@@ -13,6 +13,12 @@ RELEASE_SEARCH_S = 1.5
 MIN_EXTENSION_SPEED = 90.0  # deg/s; slower arm raises are not shots
 MIN_RELEASE_ELBOW = 130.0   # deg; the arm must actually extend
 MIN_VISIBILITY = 0.5
+# A shot is driven by the legs: the hips rise or the knees straighten. Catching a pass, or showing
+# the arm motion while standing, does neither. Either is enough: hip rise depends on a still camera.
+MIN_HIP_RISE = 0.15         # torso heights the hips climb in the picture from the dip
+MIN_KNEE_EXTENSION = 30.0   # deg
+FOLLOW_S = 0.3              # the legs may still be driving this long after release
+NO_DRIVE = "No leg drive: looks like a catch or a practice motion"
 
 
 @dataclass
@@ -49,6 +55,9 @@ def signals(seq: PoseSequence, hand: str) -> dict:
         "elbow": filled(g.joint_angle(w[:, g.SHOULDER[hand]], w[:, g.ELBOW[hand]], wrist)),
         "over_head": g.height_along(up, wrist, w[:, g.NOSE]) / torso,
         "over_shoulder": g.height_along(up, wrist, w[:, g.SHOULDER[hand]]) / torso,
+        # where the body is in the picture (0 = top); the 3D pose is hip-centred, so cannot say
+        "hip_y": filled(seq.image[:, [g.HIP["left"], g.HIP["right"]], 1].mean(1)),
+        "shoulder_y": filled(seq.image[:, [g.SHOULDER["left"], g.SHOULDER["right"]], 1].mean(1)),
     }
 
 
@@ -71,6 +80,13 @@ def _visibility_problem(seq: PoseSequence, hand: str, dip: int, release: int) ->
     if min(legs) < MIN_VISIBILITY:
         return "Legs or feet were out of frame at the dip"
     return None
+
+
+def leg_drive(seq: PoseSequence, sig: dict, dip: int, release: int) -> bool:
+    after = (seq.t >= seq.t[dip]) & (seq.t <= seq.t[release] + FOLLOW_S) & seq.valid
+    torso = max(float(np.median(np.abs(sig["hip_y"][after] - sig["shoulder_y"][after]))), 1e-6)
+    rise = (sig["hip_y"][dip] - sig["hip_y"][after].min()) / torso
+    return bool(rise >= MIN_HIP_RISE or sig["knee"][after].max() - sig["knee"][dip] >= MIN_KNEE_EXTENSION)
 
 
 def detect_reps(seq: PoseSequence, hand: str = "right") -> tuple[list[Rep], list[Rejected]]:
@@ -103,13 +119,17 @@ def detect_reps(seq: PoseSequence, hand: str = "right") -> tuple[list[Rep], list
         # Stop short of the release: knees can bend again in the air, which is not a dip.
         window = np.flatnonzero((t >= max(t[release] - DIP_LOOKBACK_S, last_release))
                                 & (t <= t[release] - MIN_DRIVE_S) & seq.valid)
-        last_release = t[release]
         # Last frame near the minimum = the moment the legs start driving up.
         dip = int(window[np.flatnonzero(knee[window] <= knee[window].min() + 2.0)[-1]]) if len(window) else 0
+        problem = _visibility_problem(seq, hand, dip, release) if dip else None
+        if dip and not problem and not leg_drive(seq, sig, dip, release):
+            # no cooldown: a shot often follows a catch straight away
+            rejected.append(Rejected(float(t[release]), NO_DRIVE))
+            continue
+        last_release = t[release]
         if dip == 0:
             rejected.append(Rejected(float(t[release]), "Clip starts mid-shot; begin a second earlier"))
             continue
-        problem = _visibility_problem(seq, hand, dip, release)
         if problem:
             rejected.append(Rejected(float(t[release]), problem))
             continue
