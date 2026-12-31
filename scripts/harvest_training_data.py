@@ -173,7 +173,8 @@ def search(pairs, roster: dict, per_query: int) -> list[dict]:
     import yt_dlp
 
     found, seen = [], set()
-    options = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
+    options = {**ingest.NETWORK_OPTIONS, "quiet": True, "no_warnings": True, "extract_flat": True,
+               "skip_download": True}
     with yt_dlp.YoutubeDL(options) as ydl:
         for player, query in pairs:
             for item in ydl.extract_info(f"ytsearch{per_query}:{query}", download=False).get("entries") or []:

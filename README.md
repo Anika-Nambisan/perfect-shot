@@ -69,6 +69,9 @@ run takes about a minute.
 YouTube's terms restrict downloading. Set `PERFECT_SHOT_YOUTUBE=0` to turn off URL import in the web app
 (recommended for any public deployment).
 
+The last 20 downloaded clips (200 MB at most) are kept in `data/cache/youtube/`, so analysing the same window again
+does not download it. Delete the folder to clear it.
+
 ## Develop
 ```bash
 .venv/bin/pytest              # needs Node for the live-mode tests

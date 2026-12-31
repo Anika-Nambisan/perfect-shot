@@ -63,3 +63,47 @@ def test_benchmarks_shift_windows_gradually_and_replace():
     assert len(std["benchmarks"]["45"]["clip"]) == 30
     assert std["windows"]["front"] == std["base_windows"]["front"]
     assert std["windows"]["45"]["elbow_release"][1] <= 180
+
+
+def simulated(**changes):
+    from app.synthetic import Shot, _smooth_uniform, trajectory
+    hand, angle = changes.pop("hand", "right"), changes.pop("angle", "45")
+    return _smooth_uniform(trajectory(Shot(**changes), hand=hand, angle=angle))
+
+
+@pytest.mark.parametrize("hold,expected", [(1.0, 0.5), (0.2, 0.3)])
+def test_follow_through_hold_lasts_until_the_arm_comes_down_up_to_the_cap(hold, expected):
+    # the arm takes a moment to come down, so it stays "up" slightly longer than `hold`
+    assert measure(simulated(hold=hold))["follow_through_hold"] == pytest.approx(expected, abs=0.1)
+
+
+def test_follow_through_hold_is_unknown_when_the_video_ends_first():
+    import numpy as np
+
+    from app.pose import PoseSequence
+    seq = simulated()
+    _, reps, _ = detect(seq)
+    keep = seq.t <= reps[0].t_release + 0.25
+    cut = PoseSequence(seq.t[keep], seq.world[keep], seq.image[keep], seq.vis[keep], seq.valid[keep])
+    assert np.isnan(measure(cut)["follow_through_hold"])
+
+
+def test_drive_ratio_is_the_same_for_either_hand_and_any_camera():
+    ratios = [measure(simulated(hand=hand, angle=angle), hand)["drive_ratio"]
+              for hand in ("right", "left") for angle in ("front", "45", "90")]
+    assert ratios == pytest.approx([ratios[0]] * 6, abs=0.01)
+
+
+def test_drive_ratio_separates_flat_pushes_from_high_arcs():
+    flat = measure(simulated(set_elevation=100, release_elevation=112))["drive_ratio"]
+    high = measure(simulated(set_elevation=120, release_elevation=160))["drive_ratio"]
+    assert flat < high
+
+
+def test_a_still_wrist_has_no_drive_ratio():
+    import numpy as np
+
+    from app.metrics import drive_ratio
+    seq = simulated()
+    seq.world[:] = seq.world[0]
+    assert np.isnan(drive_ratio(seq, 10, 30, "right"))

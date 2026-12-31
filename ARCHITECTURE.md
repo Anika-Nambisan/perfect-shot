@@ -30,7 +30,7 @@ live camera (Rep-Counter)
 | OpenCV | Reads video (respecting phone rotation) and draws the skeleton |
 | NumPy | Geometry and smoothing |
 | PyTorch | The make-probability network |
-| yt-dlp + imageio-ffmpeg | YouTube download (video only, 480p to 720p MP4 on landscape video, just the requested window) and H.264 output |
+| yt-dlp + imageio-ffmpeg | YouTube download (video only, 480p to 720p MP4 on landscape video, just the requested window; recent clips are cached in `data/cache/youtube/`, at most 20 or 200 MB) and H.264 output |
 | FastAPI + Uvicorn | Web server and job queue (one video at a time) |
 | Tailwind CSS, plain JavaScript | Mobile UI; Web Speech API for the voice coach |
 
@@ -117,6 +117,12 @@ leaving the hand is not checked, and a shot taken with almost no leg bend and no
 | Elbow lift at release | Angle between trunk and upper arm |
 | Arm hitch | How far elbow speed drops and recovers during the stroke: 0 is one push |
 | Visibility | Average MediaPipe confidence in the joints used |
+| Follow-through hold | Seconds after release with the wrist above the nose and the elbow at 130° or more, counted up to 0.5 s. Unknown if the video ends or the arm is lost while still up |
+| Release drive ratio | Upward ÷ forward wrist velocity over the 0.1 s up to release, held within ±5. Forward is the way the shoulders and hips face, so it is the same for either hand and any camera. Unknown if the wrist is all but still |
+
+The last two go to the network only: they have no target window and no coaching cue. An unknown value, including in
+shots saved before they existed, is treated as typical. Live and on-device analysis report a shot once the arm comes
+down or 0.5 s after release, so that the frames sent can measure the hold as the server's own analysis does.
 
 Two choices came from testing under simulated noise. Using the single fastest knee frame was about three times
 noisier than the halfway point, and a frame-to-frame wrist velocity swung about ±30°. Drift is measured in the 2D
@@ -148,20 +154,27 @@ blended with the original: `weight = n / (n + 10)`. One rep moves a window 9% of
 
 ```
 6 x 24 sequence -> Conv1d(16, width 5) -> GELU -> Conv1d(32, width 3) -> GELU -> pool into thirds (96) --+
-16 summary inputs -> Linear(32) -> GELU ---------------------------------------------------------------+-> 128
+18 summary inputs -> Linear(32) -> GELU ---------------------------------------------------------------+-> 128
 128 -> Linear(64) -> LayerNorm -> GELU -> Dropout -> residual block (64-64) -> LayerNorm -> Linear(1) -> sigmoid
 ```
-* **Inputs:** 13 measurements plus three camera-angle flags, each scaled to mean 0, spread 1.
+* **Inputs:** 15 measurements plus three camera-angle flags. Each has its median subtracted and is divided by its
+  interquartile range (both from the simulated training shots and saved with the model), and is held within ±8. The
+  motion sequence is scaled by mean and spread.
 * **1D convolution:** a small filter slid along time, so it responds to a local pattern (a stall, a jerk) wherever
   it happens. Pooling into thirds keeps whether it was early or late.
 * **GELU:** a smooth version of "keep positives, drop negatives".
 * **LayerNorm** keeps the numbers in a steady range. **Dropout** switches off 20% of units while training so the
   network cannot lean on any one. A **residual block** adds its output to its input, so it only learns a correction.
-* **Size:** 19,505 learned numbers per network.
+* **Size:** 19,569 learned numbers per network.
 * **Ensemble:** three networks with different random starts. The AI Make Estimate is built on their average; the page says in
   words how far apart they are. It is not a confidence interval about your real shooting.
 * **Calibration:** one "temperature" divides the outputs, chosen so that probabilities match simulated outcomes.
 * **Speed:** scoring one shot, including attribution, takes about 4 ms on an Apple M3.
+
+* **Fine-tuning on real shots** uses focal loss (gamma 1), which plays down shots already predicted well. Once there
+  are both real makes and real misses, shots from real clips are also weighted to even out the two, by at most 3×.
+  Focal loss is not a proper scoring rule, so `eval_report.json` records the Brier score and calibration error on
+  simulated shots after fine-tuning too.
 
 ### Training data, and what "make %" means
 There is no public dataset of these measurements with outcomes. `app/synthetic.py` simulates whole 3D joint
@@ -190,21 +203,25 @@ From `models/eval_report.json`, on 2,400 simulated shots not used in training (s
 
 | Model | Accuracy | ROC-AUC | Brier (lower is better) |
 |---|---|---|---|
-| Ensemble (this design) | 0.646 | 0.682 | 0.221 |
-| Same inputs, no CNN (one network) | 0.632 | 0.678 | 0.222 |
-| Previous small model | 0.628 | 0.674 | 0.225 |
-| Best possible on this simulator | 0.658 | 0.703 | 0.213 |
-| Always guess "miss" | 0.508 | 0.500 | |
+| Ensemble (this design), before fine-tuning | 0.645 | 0.666 | 0.224 |
+| Ensemble as installed, fine-tuned on 26 real makes | 0.628 | 0.662 | 0.230 |
+| Same inputs, no CNN (one network) | 0.636 | 0.661 | 0.225 |
+| Previous small model | 0.628 | 0.653 | 0.228 |
+| Best possible on this simulator | 0.654 | 0.692 | 0.216 |
+| Always guess "miss" | 0.495 | 0.500 | |
 
-Ensemble confusion matrix at a 50% threshold: 903 makes called make, 278 makes called miss, 572 misses called make,
-647 misses called miss. Scores are modest by design: outcomes are random draws with at most a 65% make chance.
+Confusion matrix of the ensemble before fine-tuning at a 50% threshold: 961 makes called make, 250 makes called miss,
+602 misses called make, 587 misses called miss. Scores are modest by design: outcomes are random draws with at most a
+65% make chance. The simulator's make rule ignores the follow-through hold and drive ratio, so these numbers cannot
+show whether either helps.
 
-What these show, using a paired bootstrap:
+A paired bootstrap on the earlier 13-input model (not repeated since) found:
 * Against the previous model, the Brier improvement is small but real (+0.004, 95% interval 0.002 to 0.007). The
   ROC-AUC improvement (+0.008) is **not** distinguishable from chance (-0.005 to 0.020).
 * **The CNN's contribution is not detectable** against a three-network ensemble without it (ROC-AUC +0.004,
   -0.003 to 0.011). The summary features already describe the simulated flaws. Whether the sequence helps on real
   shots is untested.
+
 * None of this is real-world accuracy.
 
 ### Real shots and fine-tuning

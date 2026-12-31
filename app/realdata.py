@@ -72,6 +72,9 @@ def load(folder: Path | None = None) -> dict | None:
             count = len(part["made"])
             part.update(players=np.full(count, "user"), leagues=np.full(count, "user"),
                         outcomes=np.where(part["made"] == 1, "make", "miss"))
+        missing = len(FEATURE_KEYS) - part["features"].shape[1]
+        if missing > 0:  # saved before these measurements existed: unknown, not zero
+            part["features"] = np.pad(part["features"], ((0, 0), (0, missing)), constant_values=np.nan)
         part["source"] = np.full(len(part["made"]), number)
         parts.append(part)
     if not parts:
@@ -99,6 +102,7 @@ def _add_flaw(features: np.ndarray, sequence: np.ndarray, flaw: str, rng) -> boo
         features[at("elbow_release")] -= drop
         features[at("shoulder_release")] -= 0.4 * drop
         features[at("release_height")] -= sink
+        features[at("follow_through_hold")] *= 0.25  # stays unknown if it was
         if rise > 1e-3:
             scale("elbow_speed", max(1 - drop / rise, 0.4))
     elif flaw == "shallow_dip":  # the legs barely bend, so give less drive

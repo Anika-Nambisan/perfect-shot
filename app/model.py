@@ -19,11 +19,15 @@ ROOT = Path(__file__).resolve().parent.parent
 MODEL_PATH = ROOT / "models" / "shot_model.pt"
 CACHE_DIR = ROOT / "data"
 REPORT_NAME = "eval_report.json"
-VERSION = 2
+VERSION = 3
+OLD_VERSION = 2             # 13 features, mean/std scaling: still loads until it is retrained
 MEMBERS = 3
 TAB_SIZE = len(FEATURE_KEYS) + len(ANGLES)
 SWAY = FEATURE_KEYS.index("sway")
 REAL_WEIGHT = 3.0       # on top of the small learning rate, during fine-tuning
+FOCAL_GAMMA = 1.0       # fine-tuning only: how strongly shots already predicted well are played down
+MAX_CLASS_WEIGHT = 3.0  # makes and misses are balanced by at most this factor
+SCALED_LIMIT = 8.0      # a scaled input is held within this, so a landmark spike cannot run away
 MIN_REAL_EVAL = 50      # fewer real shots than this cannot support a score
 MIN_GROUP_EVAL = 20     # and fewer than this cannot support a per-league score
 MAX_LEAGUE_BOOST = 3.0  # so a handful of shots from one league cannot dominate
@@ -59,7 +63,7 @@ def calibrate(probability: float, similarity: float, info: dict) -> float:
 
 
 class ShotNet(nn.Module):
-    def __init__(self, use_sequence: bool = True):
+    def __init__(self, use_sequence: bool = True, tab_size: int = TAB_SIZE):
         super().__init__()
         self.use_sequence = use_sequence
         if use_sequence:
@@ -69,7 +73,7 @@ class ShotNet(nn.Module):
                 nn.AdaptiveAvgPool1d(3),  # early, middle and late thirds of the shot
                 nn.Flatten(),
             )
-        self.tab = nn.Sequential(nn.Linear(TAB_SIZE, 32), nn.GELU())
+        self.tab = nn.Sequential(nn.Linear(tab_size, 32), nn.GELU())
         joined = 32 + (96 if use_sequence else 0)
         self.fuse = nn.Sequential(nn.Linear(joined, 64), nn.LayerNorm(64), nn.GELU(), nn.Dropout(0.2))
         self.block = nn.Sequential(nn.Linear(64, 64), nn.GELU(), nn.Dropout(0.2), nn.Linear(64, 64))
@@ -102,13 +106,57 @@ def table(features: np.ndarray, angles: np.ndarray) -> np.ndarray:
     return np.column_stack([features, np.eye(len(ANGLES), dtype=np.float32)[angles]])
 
 
+def robust_scale(tab: np.ndarray, angles: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Median and interquartile range of each column, ignoring missing values.
+
+    Sway is taken from the front views, the only ones that have it. A column with no spread between its
+    quartiles is scaled by its standard deviation, or by 1 if it never varies.
+    """
+    columns = np.array(tab, np.float64)
+    columns[angles != ANGLES.index("front"), SWAY] = np.nan
+    center, scale = np.zeros(columns.shape[1]), np.ones(columns.shape[1])
+    for i, column in enumerate(columns.T):
+        known = column[np.isfinite(column)]
+        if not len(known):
+            continue
+        low, center[i], high = np.percentile(known, [25, 50, 75])
+        spread = high - low if high - low > 1e-3 else known.std()
+        scale[i] = spread if spread > 1e-3 else 1.0
+    return center.astype(np.float32), scale.astype(np.float32)
+
+
+def _width(stats: dict) -> int:
+    """How many measurements the model with these statistics takes."""
+    return len(stats["tab_center"]) - len(ANGLES)
+
+
 def _tensors(data: dict, stats: dict):
-    tab = (torch.from_numpy(table(data["features"], data["angles"])) - stats["tab_mean"]) / stats["tab_std"]
+    raw = table(data["features"][:, :_width(stats)], data["angles"])
+    tab = (torch.from_numpy(raw) - stats["tab_center"]) / stats["tab_scale"]
+    if stats["robust"]:
+        tab[torch.from_numpy(np.asarray(data["angles"]) != ANGLES.index("front")), SWAY] = 0.0
+        tab = torch.nan_to_num(tab, nan=0.0).clamp(-SCALED_LIMIT, SCALED_LIMIT)  # missing = typical
     seq = (torch.from_numpy(np.array(data["sequences"], np.float32)) - stats["seq_mean"]) / stats["seq_std"]
     return tab, seq
 
 
-def _fit(network, tab, seq, y, weights, epochs, lr, validation=None, seed=0):
+def focal_loss(logits: torch.Tensor, y: torch.Tensor, gamma: float) -> torch.Tensor:
+    """Cross-entropy per shot, scaled down by (1 - probability of the right answer) ** gamma."""
+    loss = nn.functional.binary_cross_entropy_with_logits(logits, y, reduction="none")
+    return loss * (-torch.expm1(-loss)).clamp_min(1e-6) ** gamma if gamma else loss
+
+
+def class_weights(made: np.ndarray) -> np.ndarray:
+    """A weight per shot that evens out makes and misses, within MAX_CLASS_WEIGHT. All 1 if either is absent."""
+    weights = np.ones(len(made))
+    makes = int((made == 1).sum())
+    if 0 < makes < len(made):
+        for outcome, count in ((1, makes), (0, len(made) - makes)):
+            weights[made == outcome] = np.clip(len(made) / (2 * count), 1 / MAX_CLASS_WEIGHT, MAX_CLASS_WEIGHT)
+    return weights
+
+
+def _fit(network, tab, seq, y, weights, epochs, lr, validation=None, seed=0, gamma=0.0):
     torch.manual_seed(seed)
     optimiser = torch.optim.AdamW(network.parameters(), lr=lr, weight_decay=0.02)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimiser, epochs)
@@ -118,7 +166,7 @@ def _fit(network, tab, seq, y, weights, epochs, lr, validation=None, seed=0):
         network.train()
         for batch in torch.randperm(len(y)).split(256):
             optimiser.zero_grad()
-            loss = loss_fn(network(tab[batch], seq[batch]), y[batch])
+            loss = focal_loss(network(tab[batch], seq[batch]), y[batch], gamma)
             ((loss * weights[batch]).sum() / weights[batch].sum()).backward()
             optimiser.step()
         schedule.step()
@@ -149,7 +197,7 @@ class Ensemble:
 
     @staticmethod
     def _one(features: dict, sequence: np.ndarray, angle: str) -> dict:
-        return {"features": np.array([[features[k] for k in FEATURE_KEYS]], np.float32),
+        return {"features": np.array([[features.get(k, np.nan) for k in FEATURE_KEYS]], np.float32),
                 "sequences": sequence[None], "angles": np.array([ANGLES.index(angle)])}
 
     def predict(self, features: dict, sequence: np.ndarray, angle: str) -> tuple[float, float]:
@@ -163,6 +211,9 @@ class Ensemble:
         """
         tab, seq = _tensors(self._one(features, sequence, angle), self.stats)
         base_tab, base_seq = _tensors(self._one(*self.references[angle], angle), self.stats)
+        keys = FEATURE_KEYS[:_width(self.stats)]
+        missing = [i for i, key in enumerate(keys) if not np.isfinite(features.get(key, np.nan))]
+        tab[0, missing] = base_tab[0, missing]  # an unknown measurement is not blamed for anything
         alpha = (torch.arange(steps) + 0.5) / steps
         path_tab = (base_tab + alpha[:, None] * (tab - base_tab)).requires_grad_(True)
         path_seq = (base_seq + alpha[:, None, None] * (seq - base_seq)).requires_grad_(True)
@@ -170,7 +221,7 @@ class Ensemble:
         grad_tab, grad_seq = torch.autograd.grad(output, (path_tab, path_seq))
         by_feature = ((tab - base_tab) * grad_tab.mean(0))[0]
         by_channel = ((seq - base_seq) * grad_seq.mean(0))[0].sum(1)
-        return ({key: float(by_feature[i]) for i, key in enumerate(FEATURE_KEYS)},
+        return ({key: float(by_feature[i]) for i, key in enumerate(keys)},
                 {key: float(by_channel[i]) for i, key in enumerate(CHANNELS)})
 
 
@@ -193,6 +244,9 @@ def fine_tune(members, stats, real: dict, replay: dict, epochs: int = 20, seed: 
 
     Counterfactual misses are derived here, from the shots passed in and nothing else, so a shot held out
     of `real` takes its counterfactual with it.
+
+    The loss is focal, and once there are both real makes and real misses, the shots derived from real
+    ones are also weighted to even out the two. Simulated shots keep weight 1.
     """
     rng = np.random.default_rng(seed)
     count = min(len(replay["made"]), max(4 * len(real["made"]), 512))
@@ -207,10 +261,13 @@ def fine_tune(members, stats, real: dict, replay: dict, epochs: int = 20, seed: 
     if paired is not None:
         data = _join(data, paired)
         weights = np.concatenate([weights, COUNTERFACTUAL_WEIGHT * visibility[paired["pair"]]])
+    if 0 < real["made"].sum() < len(real["made"]):  # assumed misses alone do not call for reweighting
+        derived = np.r_[0:len(real["made"]), len(real["made"]) + count:len(weights)]
+        weights[derived] *= class_weights(data["made"][derived])
     weights = torch.from_numpy(weights.astype(np.float32))
     tab, seq = _tensors(data, stats)
     y = torch.from_numpy(data["made"])
-    return [_fit(copy.deepcopy(m), tab, seq, y, weights, epochs, 3e-4, seed=seed + i)
+    return [_fit(copy.deepcopy(m), tab, seq, y, weights, epochs, 3e-4, seed=seed + i, gamma=FOCAL_GAMMA)
             for i, m in enumerate(members)]
 
 
@@ -236,8 +293,12 @@ def _evaluate_real(members, stats, temperature, real: dict | None, replay: dict,
     return report, predicted
 
 
-def group_report(shots: dict | None, predicted: np.ndarray | None, standards: dict) -> dict:
-    """Per league: shot counts, held-out scores, and how the body-normalised ratios compare."""
+def group_report(shots: dict | None, predicted: np.ndarray | None, standards: dict,
+                 unseen: np.ndarray | None = None) -> dict:
+    """Per league (NBA, WNBA, user): shot counts, scores, and how the body-normalised ratios compare.
+
+    `predicted` (held-out folds) and `unseen` (the model before fine-tuning) are for the labelled shots.
+    """
     groups = {}
     for league in realdata.LEAGUES:
         mine = np.zeros(0, int) if shots is None else np.flatnonzero(shots["leagues"] == league)
@@ -253,9 +314,14 @@ def group_report(shots: dict | None, predicted: np.ndarray | None, standards: di
             result = evaluate.report(made, predicted[where])
             scores = {key: result[key] for key in scores}
             entry["validation"] = "held-out clips"
-        else:
+        elif len(where) < MIN_GROUP_EVAL:
             entry["validation"] = f"not enough labelled shots ({len(where)}; need {MIN_GROUP_EVAL}+)"
+        else:
+            entry["validation"] = "no held-out score yet: cross-validation needs more real data (see real.status)"
         entry.update(scores)
+        entry["without_fine_tuning"] = None
+        if unseen is not None and len(where) >= MIN_GROUP_EVAL:
+            entry["without_fine_tuning"] = evaluate.report(shots["made"][labelled[where]], unseen[where])
         entry["ratios"] = {}
         for key in RATIO_KEYS if len(mine) else ():
             values = shots["features"][mine, FEATURE_KEYS.index(key)]
@@ -294,10 +360,10 @@ def train(baseline=None, real: dict | None = None, use_real: bool = True, sample
     val_set = _take(data, slice(cut_train, cut_val))
     test_set = _take(data, slice(cut_val, None))
 
-    tab = table(train_set["features"], train_set["angles"])
+    center, scale = robust_scale(table(train_set["features"], train_set["angles"]), train_set["angles"])
     sequences = torch.from_numpy(train_set["sequences"])
     stats = {
-        "tab_mean": torch.from_numpy(tab.mean(0)), "tab_std": torch.from_numpy(tab.std(0)).clamp_min(1e-3),
+        "tab_center": torch.from_numpy(center), "tab_scale": torch.from_numpy(scale), "robust": True,
         "seq_mean": sequences.mean((0, 2), keepdim=True)[0],
         "seq_std": sequences.std((0, 2), keepdim=True)[0].clamp_min(1e-3),
     }
@@ -320,8 +386,10 @@ def train(baseline=None, real: dict | None = None, use_real: bool = True, sample
               "synthetic_test": {"ensemble": evaluate.report(test_set["made"], ensemble.predict_batch(test_set)[0])}}
     if installed is not None:  # the model in use, scored on the very same held-out shots
         report["installed_synthetic"] = evaluate.report(test_set["made"], installed.predict_batch(test_set)[0])
+    unseen = None
     if real is not None:  # before fine-tuning, so these real shots are unseen
-        report["real_without_fine_tuning"] = evaluate.report(real["made"], ensemble.predict_batch(real)[0])
+        unseen = ensemble.predict_batch(real)[0]
+        report["real_without_fine_tuning"] = evaluate.report(real["made"], unseen)
     if compare:
         results = report["synthetic_test"]
         for name, factory in (("previous_small_mlp", small_mlp), ("without_sequence", lambda: ShotNet(False))):
@@ -331,12 +399,14 @@ def train(baseline=None, real: dict | None = None, use_real: bool = True, sample
         results["always_miss_accuracy"] = round(float(1 - test_set["made"].mean()), 4)
 
     report["real"], predicted = _evaluate_real(members, stats, temperature, real, train_set, counterfactuals)
-    report["groups"] = group_report(shots, predicted, baseline)
+    report["groups"] = group_report(shots, predicted, baseline, unseen)
     paired = None
     if real is not None:
         tuned = fine_tune(members, stats, real, train_set, counterfactuals=counterfactuals)
         ensemble = Ensemble(tuned, stats, temperature, references, {})
         paired = realdata.counterfactual_misses(real) if counterfactuals else None
+        report["synthetic_test_after_fine_tuning"] = evaluate.report(test_set["made"],
+                                                                     ensemble.predict_batch(test_set)[0])
     makes = 0 if real is None else int(real["made"].sum())
     ensemble.info = {"synthetic_reps": cut_train, "real_makes": makes,
                      "real_misses": 0 if real is None else len(real["made"]) - makes}
@@ -383,15 +453,19 @@ def load(path: Path | None = None) -> Ensemble | None:
     if not path.exists():
         return None
     saved = torch.load(path, weights_only=True)
-    if saved.get("version") != VERSION:
+    version, stats = saved.get("version"), saved.get("stats")
+    if version == OLD_VERSION:
+        stats = {"tab_center": stats["tab_mean"], "tab_scale": stats["tab_std"], "robust": False,
+                 "seq_mean": stats["seq_mean"], "seq_std": stats["seq_std"]}
+    elif version != VERSION:
         return None
     members = []
     for state in saved["members"]:
-        network = ShotNet()
+        network = ShotNet(tab_size=len(stats["tab_center"]))
         network.load_state_dict(state)
         members.append(network)
     references = {a: (f, s.numpy()) for a, (f, s) in saved["references"].items()}
-    return Ensemble(members, saved["stats"], saved["temperature"], references, saved["info"])
+    return Ensemble(members, stats, saved["temperature"], references, saved["info"])
 
 
 def brier_problems(report: dict) -> list[str]:

@@ -2,14 +2,22 @@
 import numpy as np
 
 from . import geometry as g
-from .events import Rep, signals
+from .events import MIN_RELEASE_ELBOW, MIN_VISIBILITY, Rep, signals
 from .pose import PoseSequence
 
 METRIC_KEYS = ("elbow_release", "knee_dip", "alignment", "release_height", "dip_to_release")
 DYNAMIC_KEYS = ("trajectory_angle", "elbow_speed", "knee_speed", "knee_lag", "sway",
-                "shoulder_release", "hitch", "visibility")
+                "shoulder_release", "hitch", "visibility",
+                "follow_through_hold", "drive_ratio")  # new keys go last: older files and models lack them
 FEATURE_KEYS = METRIC_KEYS + DYNAMIC_KEYS
 WRIST_WINDOW_S = 0.2  # the wrist's direction is taken over this long before release
+# Follow-through hold. The cap is what every source can supply: detector.mjs waits and sends this much.
+HOLD_CAP_S = 0.5
+HOLD_GAP_S = 0.15           # a shorter lapse is tracking jitter, not the arm coming down
+HOLD_LOST_S = 0.3           # with the arm unseen for longer than this, when it came down is unknown
+RELEASE_VELOCITY_S = 0.1    # the drive ratio uses the wrist's velocity over this long up to release
+MIN_WRIST_SPEED = 0.2       # m/s; slower than this has no direction
+MAX_DRIVE_RATIO = 5.0
 
 
 def twist_angle(world: np.ndarray, frame: int) -> float:
@@ -47,6 +55,59 @@ def wrist_path_angle(seq: PoseSequence, release: int, hand: str) -> float:
     up = g.up_axis(seq.world[release:release + 1])[0]
     rise = float(np.dot(moved, up))
     return float(np.degrees(np.arctan2(rise, np.linalg.norm(moved - rise * up))))
+
+
+def follow_through_hold(seq: PoseSequence, sig: dict, release: int, hand: str) -> float:
+    """Seconds after release with the wrist above the head and the elbow extended, at most HOLD_CAP_S.
+
+    NaN (unknown) if the video ends, or the arm is lost, while it is still up.
+    """
+    t = seq.t
+    arm = [g.SHOULDER[hand], g.ELBOW[hand], g.WRIST[hand]]
+    seen = seq.valid & (seq.vis[:, arm].min(1) >= MIN_VISIBILITY)
+    held = (sig["over_head"] > 0) & (sig["elbow"] >= MIN_RELEASE_ELBOW)
+    last_held = previous = t[release]
+    for i in range(release + 1, len(t)):
+        if not seen[i]:
+            continue
+        if t[i] - previous > HOLD_LOST_S:
+            break
+        previous = t[i]
+        if held[i]:
+            last_held = t[i]
+            if last_held - t[release] >= HOLD_CAP_S - 1e-6:
+                return HOLD_CAP_S
+        elif t[i] - last_held > HOLD_GAP_S:
+            return float(last_held - t[release])
+    return float("nan")
+
+
+def drive_ratio(seq: PoseSequence, dip: int, release: int, hand: str) -> float:
+    """Upward over forward wrist velocity at release: low is a flat push, high a high arc.
+
+    Forward is where the body faces, from the left-to-right line of the shoulders and hips, so it does
+    not depend on the shooting hand or the camera. Held within +/-MAX_DRIVE_RATIO (straight up, or
+    moving backwards, counts as the limit). NaN if the wrist is all but still.
+    """
+    t = seq.t
+    near = np.flatnonzero((t >= t[release] - RELEASE_VELOCITY_S - 1e-6) & (t <= t[release]) & seq.valid)
+    if len(near) < 2:
+        return float("nan")
+    wrist = seq.world[:, g.WRIST[hand]] - g.midpoint(seq.world, g.HIP)
+    velocity = (wrist[near[-1]] - wrist[near[0]]) / (t[near[-1]] - t[near[0]])
+    up = g.up_axis(seq.world[release:release + 1])[0]
+    body = seq.world[dip:release + 1][seq.valid[dip:release + 1]]
+    if not len(body):
+        return float("nan")
+    across = sum(body[:, pair["left"]] - body[:, pair["right"]] for pair in (g.SHOULDER, g.HIP)).mean(0)
+    facing = np.cross(across - np.dot(across, up) * up, up)
+    if np.linalg.norm(facing) < 1e-6:
+        return float("nan")
+    rise, forward = float(np.dot(velocity, up)), float(np.dot(velocity, g.unit(facing)))
+    if np.hypot(rise, forward) < MIN_WRIST_SPEED:
+        return float("nan")
+    ratio = rise / max(forward, abs(rise) / MAX_DRIVE_RATIO, 1e-9)
+    return float(np.clip(ratio, -MAX_DRIVE_RATIO, MAX_DRIVE_RATIO))
 
 
 def leg_drive_midpoint(knee: np.ndarray, dip: int, release: int) -> int:
@@ -99,5 +160,7 @@ def rep_metrics(seq: PoseSequence, rep: Rep, hand: str) -> dict[str, float]:
         "shoulder_release": (shoulder, 1),
         "hitch": (speed_dip(elbow_speed[rep.set_point:rep.release + 1]), 3),
         "visibility": (seq.vis[legs][:, joints].mean(), 3),
+        "follow_through_hold": (follow_through_hold(seq, sig, rep.release, hand), 3),
+        "drive_ratio": (drive_ratio(seq, rep.dip, rep.release, hand), 3),
     }
     return {key: round(float(value), digits) for key, (value, digits) in values.items()}

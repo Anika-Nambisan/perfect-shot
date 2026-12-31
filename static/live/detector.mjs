@@ -8,7 +8,10 @@ const MIN_HIP_RISE = 0.15, MIN_KNEE_EXTENSION = 30, FOLLOW_S = 0.3;
 const NO_DRIVE = "No leg drive: looks like a catch or a practice motion";
 const SIGMA_S = 0.04, MAX_GAP_S = 0.25, BUFFER_S = 6;
 const CONFIRM_S = 0.45; // wait this long after the fastest frame, so the release is final
-const SEND_BEFORE_S = 0.6, SEND_AFTER_S = 0.35;
+// The follow-through hold is measured on the server over at most HOLD_S after release (app/metrics.py), so a
+// shot is reported once the arm has come down or that long has passed, with the frames to show which.
+const HOLD_S = 0.5, HOLD_GAP_S = 0.15;
+const SEND_BEFORE_S = 0.6, SEND_AFTER_S = HOLD_S + 0.15;
 
 const NOSE = 0;
 const SIDE = {
@@ -126,6 +129,17 @@ function legDrive({ t, valid, knee, hipY, shoulderY }, dip, release) {
   return rise >= MIN_HIP_RISE || Math.max(...after.map((i) => knee[i])) - knee[dip] >= MIN_KNEE_EXTENSION;
 }
 
+function stillHolding({ t, valid, overHead, elbow }, release, now) {
+  if (now - t[release] >= HOLD_S) return false;
+  let lastHeld = t[release];
+  for (let i = release + 1; i < t.length; i++) {
+    if (!valid[i]) continue;
+    if (overHead[i] > 0 && elbow[i] >= MIN_RELEASE_ELBOW) lastHeld = t[i];
+    else if (t[i] - lastHeld > HOLD_GAP_S) return false;
+  }
+  return true;
+}
+
 function visibilityProblem(frames, hand, dip, release) {
   const side = SIDE[hand];
   if (Math.min(...[side.shoulder, side.elbow, side.wrist].map((j) => frames[release].vis[j])) < MIN_VISIBILITY)
@@ -182,6 +196,7 @@ export class RepDetector {
         this.ignored = t[release]; // no cooldown: a shot often follows a catch straight away
         return { status: "rejected", reason: NO_DRIVE, quiet: true, tRelease: t[release] };
       }
+      if (!problem && stillHolding(sig, release, now)) continue;
       this.lastRelease = t[release];
       if (problem) return { status: "rejected", reason: problem, tRelease: t[release] };
 

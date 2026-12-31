@@ -5,6 +5,7 @@ __pycache__/
 node_modules/
 .DS_Store
 data/*
+data/cache/
 !data/.gitkeep
 models/*
 !models/.gitkeep

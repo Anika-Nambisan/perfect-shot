@@ -38,6 +38,7 @@ class Shot:
     twist: float = 5.0           # shoulders relative to hips, degrees
     sway: float = 0.03           # sideways drift, torso lengths
     hitch: float = 0.0           # 0..1, stall in the middle of the arm stroke
+    hold: float = 1.0            # seconds the follow-through stays up after release
 
 
 def _step(u):
@@ -83,6 +84,10 @@ def trajectory(shot: Shot, hand: str = "right", angle: str = "45", dip: float = 
     progress = _stroke_progress((t[stroke] - set_time) / (release - set_time), shot.hitch)
     elbow[stroke] = 65 + (shot.elbow_release - 65) * progress
     arm[stroke] = shot.set_elevation + (shot.release_elevation - shot.set_elevation) * progress
+
+    lowered = _step((t - release - shot.hold) / 0.25)
+    elbow += (90 - elbow) * lowered
+    arm += (25 - arm) * lowered
 
     w = np.zeros((n, 33, 3))
     up = np.array([0.0, -1.0, 0.0])
@@ -193,6 +198,7 @@ def true_make_probability(features: dict, baseline: dict) -> float:
 def generate(baseline: dict, n: int = 16000, seed: int = 7) -> dict:
     """Simulate n detected shots. Features are noisy; labels come from the noise-free shot."""
     rng = np.random.default_rng(seed)
+    holds = np.random.default_rng([seed, 1])  # its own stream, so it leaves the other choices as they were
     features, sequences, angles, probability = [], [], [], []
     attempts = 0
     while len(features) < n:
@@ -200,6 +206,8 @@ def generate(baseline: dict, n: int = 16000, seed: int = 7) -> dict:
         if attempts > 3 * n + 50:
             raise RuntimeError("Simulator shots are not being detected")
         shot, angle = random_shot(rng), ANGLES[rng.integers(3)]
+        # Varied so the network sees short and long holds. The make rule below ignores it: no assumption added.
+        shot.hold = holds.uniform(0.08, 0.35) if holds.random() < 0.3 else holds.uniform(0.35, 1.0)
         clean = trajectory(shot, angle=angle)
         truth = measure(clean)
         noisy = measure(add_tracking_noise(clean, angle, rng, level=rng.uniform(0.5, 1.6)))

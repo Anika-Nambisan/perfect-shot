@@ -2,6 +2,7 @@ import json
 
 import numpy as np
 import pytest
+import torch
 
 from app import baseline, coach, evaluate, model, realdata, synthetic
 from app.metrics import FEATURE_KEYS
@@ -54,7 +55,7 @@ def test_tracking_noise_is_about_seven_degrees():
 
 def test_network_size(ensemble):
     assert len(ensemble.members) == 3
-    assert sum(p.numel() for p in model.ShotNet().parameters()) == 19505
+    assert sum(p.numel() for p in model.ShotNet().parameters()) == 19569
 
 
 def test_learned_something_and_reports_it(ensemble):
@@ -215,3 +216,79 @@ def test_counterfactuals_stay_with_their_source_and_out_of_the_scores(tmp_path, 
     assert trained.info == {"synthetic_reps": 560, "real_makes": 45, "real_misses": 10}
     assert trained.report["training"]["counterfactual_misses"] == 45
     assert len(realdata.load(folder)["made"]) == 55
+
+
+def test_shots_saved_before_the_new_measurements_load_with_them_missing(tmp_path):
+    features, sequence = shot()
+    old = len(FEATURE_KEYS) - 2
+    path = tmp_path / "old.npz"
+    np.savez_compressed(path, features=np.array([[features[k] for k in FEATURE_KEYS[:old]]], np.float32),
+                        sequences=sequence[None], angles=np.array([1]), made=np.array([1.0], np.float32))
+    before = path.read_bytes()
+    loaded = realdata.load(tmp_path)
+    assert loaded["features"].shape == (1, len(FEATURE_KEYS)) and np.isnan(loaded["features"][0, old:]).all()
+    assert path.read_bytes() == before
+
+
+def test_scaling_is_by_median_and_quartiles_and_survives_flat_and_missing_columns():
+    tab = np.zeros((101, model.TAB_SIZE))
+    tab[:, 0] = np.arange(101)
+    tab[-1, 0] = 1e6                       # one spike moves neither number
+    tab[:, 1] = 7.0                        # never varies
+    tab[:, 2] = np.nan                     # never measured
+    center, scale = model.robust_scale(tab, np.zeros(101, int))
+    assert (center[0], scale[0]) == (50, 50)
+    assert (center[1], scale[1]) == (7, 1) and (center[2], scale[2]) == (0, 1)
+
+
+def test_missing_and_spiking_inputs_are_held_in_range(ensemble):
+    features, sequence = shot()
+    unknown = {**features, "follow_through_hold": float("nan"), "drive_ratio": float("nan"), "elbow_speed": 1e9}
+    data = ensemble._one(unknown, sequence, "45")
+    tab, _ = model._tensors(data, ensemble.stats)
+    assert tab[0, FEATURE_KEYS.index("drive_ratio")] == 0 and tab.abs().max() <= model.SCALED_LIMIT
+    by_feature, _ = ensemble.attribute(unknown, sequence, "45")
+    assert by_feature["drive_ratio"] == 0 and np.isfinite(list(by_feature.values())).all()
+    assert 0 <= ensemble.predict(unknown, sequence, "45")[0] <= 1
+
+
+def test_a_model_from_before_the_new_measurements_still_loads_and_faces_the_gate(tmp_path):
+    old = len(FEATURE_KEYS) - 2 + 3
+    path = tmp_path / "old.pt"
+    features, sequence = shot()
+    references = {a: ({k: features[k] for k in FEATURE_KEYS[:-2]}, torch.from_numpy(sequence))
+                  for a in ("front", "45", "90")}
+    torch.save({"version": 2, "members": [model.ShotNet(tab_size=old).state_dict()], "temperature": 1.0, "info": {},
+                "references": references,
+                "stats": {"tab_mean": torch.zeros(old), "tab_std": torch.ones(old) * 100,
+                          "seq_mean": torch.zeros(6, 1), "seq_std": torch.ones(6, 1) * 100}}, path)
+    loaded = model.load(path)
+    assert 0 <= loaded.predict(features, sequence, "45")[0] <= 1
+    assert len(loaded.attribute(features, sequence, "45")[0]) == len(FEATURE_KEYS) - 2
+    report = model.train(use_real=False, samples=800, epochs=2, path=None, compare=False, cache_dir=tmp_path,
+                         installed=loaded).report
+    assert "brier" in report["installed_synthetic"]
+
+
+def test_class_weights_even_out_outcomes_within_limits():
+    assert list(model.class_weights(np.ones(5))) == [1] * 5          # no misses: nothing to boost
+    assert list(model.class_weights(np.zeros(5))) == [1] * 5
+    weights = model.class_weights(np.array([1.0] * 99 + [0.0]))
+    assert weights[-1] == model.MAX_CLASS_WEIGHT and weights[0] == pytest.approx(100 / 198)
+
+
+def test_focal_loss_plays_down_shots_already_predicted_well():
+    logits, y = torch.tensor([3.0, -3.0]), torch.tensor([1.0, 1.0])
+    plain, focal = model.focal_loss(logits, y, 0), model.focal_loss(logits, y, 2)
+    assert focal[0] / plain[0] < 0.01 and focal[1] / plain[1] > 0.8
+
+
+def test_each_group_reports_its_scores_before_fine_tuning(tmp_path):
+    one = shot()
+    realdata.save("u", ["make"] * 20, "45", [one] * 20, tmp_path)
+    realdata.save("w", ["benchmark"], "45", [one], tmp_path, league="WNBA")
+    shots = realdata.load(tmp_path)
+    groups = model.group_report(shots, None, baseline.load(), unseen=np.full(20, 0.4))
+    assert set(groups) == {"NBA", "WNBA", "user"}
+    assert groups["user"]["without_fine_tuning"]["brier"] == 0.36
+    assert groups["WNBA"]["without_fine_tuning"] is None and groups["NBA"]["shots"] == 0

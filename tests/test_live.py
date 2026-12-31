@@ -8,7 +8,10 @@ import numpy
 import pytest
 
 from app import overlay
-from app.events import detect, signals
+from app.events import Rep, detect, signals
+from app.metrics import rep_metrics
+from app.pose import PoseSequence, smooth
+from app.synthetic import Shot, trajectory
 from tests.synth import make_shots
 
 RUNNER = Path(__file__).parent / "run_detector.mjs"
@@ -45,6 +48,21 @@ def test_matches_python_detector(kwargs, hand):
         for name in ("Dip", "Set", "Release"):
             assert event[f"t{name}"] == pytest.approx(getattr(rep, f"t_{name.lower()}"), abs=0.051)
         assert event["delay"] < 0.7  # the flash follows the shot quickly
+
+
+@pytest.mark.parametrize("hold", [0.15, 1.0])
+def test_the_frames_sent_measure_the_same_follow_through(hold):
+    seq = trajectory(Shot(hold=hold))
+    clean, reps, _ = detect(seq)
+    [event] = live(seq)
+    assert event["delay"] < 0.6
+    start = int(abs(seq.t - event["tRelease"]).argmin()) - event["release"]
+    kept = slice(start, start + event["frames"])
+    sent = smooth(PoseSequence(*[a[kept] for a in (seq.t, seq.world, seq.image, seq.vis, seq.valid)]))
+    marks = event["dip"], event["set_point"], event["release"]  # as app/live.py takes them
+    rep = Rep(1, *marks, *[float(sent.t[i]) for i in marks])
+    measured = rep_metrics(sent, rep, "right")["follow_through_hold"]
+    assert measured == pytest.approx(rep_metrics(clean, reps[0], "right")["follow_through_hold"], abs=0.04)
 
 
 def test_rejects_hidden_feet_once():

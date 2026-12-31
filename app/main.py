@@ -93,6 +93,8 @@ def run_job(job_id: str, source: str, options: dict) -> None:
     def progress(stage, frames=None):
         if job["status"] != "done":  # drawing the video must not hide results already shown
             job.update(status="running", stage=stage, frames=frames)
+            if stage == "Loaded from cache":
+                job["cached"] = True  # stays: the stage itself passes faster than the page polls
 
     def ready(result, shots):
         """Scores are in: show them now, while the replay video is still being drawn."""

@@ -96,7 +96,7 @@ def test_downloads_are_480p_to_720p_video_only_and_fetch_just_the_window(tmp_pat
 
 def test_a_downloaded_window_is_not_cut_again_and_the_tap_time_follows_it(tmp_path, monkeypatch):
     seen = {}
-    monkeypatch.setattr(ingest, "download_youtube", lambda url, folder, start, end: folder / "clip.mp4")
+    monkeypatch.setattr(ingest, "download_youtube", lambda url, folder, *rest: folder / "clip.mp4")
     monkeypatch.setattr(ingest, "normalize", lambda video, folder, *trim: seen.update(trim=trim) or video)
     monkeypatch.setattr(ingest, "extract_pose", lambda *a, **k: seen.update(lock=k["lock"]))
     monkeypatch.setattr(ingest, "detect", lambda sequence, hand: (sequence, [], []))

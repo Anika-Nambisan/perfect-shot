@@ -352,6 +352,13 @@ async function onDevice(file, fields, signal) {
   present(done.result, done.sessionId);
 }
 
+// "Downloading clip... 64%" and "Loaded from cache" read as they are; other stages get an ellipsis.
+function stageText({ stage, frames, cached }) {
+  if (stage === "Loaded from cache") return stage;
+  const text = stage.includes("...") ? stage : `${stage}${frames ? ` (${frames} frames)` : ""}…`;
+  return cached ? `Loaded from cache · ${text}` : text;
+}
+
 async function onServer(body, mine, signal, notice) {
   progress(0, body.has("file") ? "Uploading…" : "Starting…");
   const job = await upload(body, (share) => mine === run && progress(0, `Uploading ${Math.round(share * 100)}%`), signal);
@@ -370,7 +377,7 @@ async function onServer(body, mine, signal, notice) {
       if (video === "rendering") awaitVideo(mine, job.job_id); // not awaited: results are usable now
       return;
     }
-    progress(STEPS[state.stage] ?? 0, `${state.stage}${state.frames ? ` (${state.frames} frames)` : ""}…`);
+    progress(STEPS[state.stage] ?? 0, stageText(state));
   }
 }
 
