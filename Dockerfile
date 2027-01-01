@@ -23,7 +23,9 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 RUN mkdir models data \
     && curl -fsSL --retry 3 -o models/pose_landmarker_full.task \
-       https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
+       https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task \
+    && curl -fsSL --retry 3 -o models/efficientdet_lite0.tflite \
+       https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite
 COPY app ./app
 COPY config ./config
 COPY scripts ./scripts

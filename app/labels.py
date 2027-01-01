@@ -19,6 +19,13 @@ def upload_key(digest: str, start: str, end: str, hand: str) -> str:
     return "|".join(["upload", digest, start, end, hand])
 
 
+def remove_manual_keys(key: str) -> None:
+    """A clip labelled when the hand was chosen by hand holds the same shots: do not count them twice."""
+    if key.startswith("upload|") and key.endswith("|auto"):
+        for hand in ("right", "left"):
+            realdata.remove(key.removesuffix("auto") + hand)
+
+
 def build_router(get_job) -> APIRouter:
     """get_job(job_id) -> None, or {"shots": [(features, sequence)], "angle", "source_key", "labels": {}}."""
     router = APIRouter(prefix="/api")
@@ -44,6 +51,7 @@ def build_router(get_job) -> APIRouter:
                     reps = sorted(after)
                     realdata.save(job["source_key"], [after[r] for r in reps], job["angle"],
                                   [job["shots"][r] for r in reps])
+                    remove_manual_keys(job["source_key"])
                 else:
                     realdata.remove(job["source_key"])
                 before.clear()

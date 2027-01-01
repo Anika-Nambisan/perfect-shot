@@ -15,7 +15,7 @@ from . import baseline as baselines
 from . import coach, ingest, labels, personal, realdata, retrain, status
 from .angle import detect_angle
 from .baseline import ANGLES
-from .events import Rep
+from .events import HANDS, UNSURE_HAND, Rep, pick_hand
 from .metrics import rep_metrics
 from .pose import PoseSequence, smooth
 from .sequence import rep_sequence
@@ -42,7 +42,8 @@ class Clip(BaseModel):
 
 class Shot(BaseModel):
     session_id: str
-    hand: str
+    hand: str  # "right", "left" or "auto"
+    detected: str | None = None  # with "auto": the hand the browser's own detector told
     angle: str
     aspect: float = Field(gt=0.1, lt=10)
     frames: list[Frame] = Field(min_length=5, max_length=MAX_FRAMES)
@@ -84,7 +85,8 @@ def build_router(get_model) -> APIRouter:
 
     @router.post("/score-rep")
     def score_rep(shot: Shot):
-        if shot.hand not in ("right", "left") or shot.angle not in (*ANGLES, "auto"):
+        hand_ok = shot.hand in (*HANDS, "auto") and shot.detected in (None, *HANDS)
+        if not hand_ok or shot.angle not in (*ANGLES, "auto"):
             raise HTTPException(422, "Unknown hand or camera angle")
         if not re.fullmatch(r"[0-9a-f]{8,64}", shot.session_id):
             raise HTTPException(422, "Bad session id")
@@ -98,9 +100,14 @@ def build_router(get_model) -> APIRouter:
                 raise HTTPException(422, str(error))
             key = labels.upload_key(shot.clip.digest, shot.clip.start, shot.clip.end, shot.hand)
         seq = smooth(_sequence(shot))
+        hand = shot.hand
+        if hand == "auto":
+            hand = shot.detected or pick_hand(seq, float(seq.t[shot.release]))
+            if not hand:
+                raise HTTPException(422, UNSURE_HAND)
         rep = Rep(1, shot.dip, shot.set_point, shot.release,
-                  float(seq.t[shot.dip]), float(seq.t[shot.set_point]), float(seq.t[shot.release]))
-        features, motion = rep_metrics(seq, rep, shot.hand), rep_sequence(seq, rep, shot.hand)
+                  float(seq.t[shot.dip]), float(seq.t[shot.set_point]), float(seq.t[shot.release]), hand)
+        features, motion = rep_metrics(seq, rep, hand), rep_sequence(seq, rep, hand)
         angle, detected = shot.angle, shot.angle == "auto"
         if detected:
             with lock:  # one camera: later shots of a session keep its first view
@@ -122,7 +129,8 @@ def build_router(get_model) -> APIRouter:
             rep_id = len(session["reps"]) - 1
             recurring = coach.recurring_flaw([r["assessment"] for r in session["reps"]])
         return {"rep_id": rep_id, "recurring": recurring, "joints": status.joint_status(assessment), **assessment,
-                "angle": angle, "angle_detected": detected}
+                "angle": angle, "angle_detected": detected,
+                "hand": hand, "hand_detected": shot.hand == "auto"}
 
     @router.post("/rep-result")
     def rep_result(outcome: Outcome, background_tasks: BackgroundTasks):

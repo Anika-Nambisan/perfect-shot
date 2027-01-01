@@ -1,12 +1,13 @@
 // Runs the browser side of on-device analysis: decodes the chosen file frame by frame, finds the poses,
 // and sends only each shot's landmarks to the server to be scored. The video itself never leaves the device.
 import { buildResult, findShots, parseTime, sampleTimes, shotPayload, videoAngle } from "./device.mjs";
-import { heldBall } from "./live/ball.mjs";
+import { Eyes } from "./live/detect.mjs";
 import { createLandmarkers } from "./live/pose.mjs";
+import { ShooterLock } from "./live/tracker.mjs";
 
 const MAX_SIDE = 960;                       // as app/pose.py
 const LOAD_S = 20, SEEK_S = 10, MODEL_S = 90, SCORE_S = 180;
-const CHECK_S = 1, CROWD_HOLD_S = 3;        // when to look for more than one person, as the live screen
+const CHECK_S = 1, CROWD_HOLD_S = 3;        // when to look past the locked shooter, as the live screen
 const HASH_LIMIT = 500 * 1024 * 1024;
 
 // Failures of this browser to read or track the video: the caller uploads it to the server instead.
@@ -63,11 +64,11 @@ async function seek(video, t, signal) {
 // A blank frame makes a tracker forget whoever it was following.
 function forget(canvas) {
   canvas.width = canvas.height = 256;
-  for (const landmarker of Object.values(landmarkers)) landmarker.detectForVideo(canvas, clock += 1000);
+  for (const landmarker of [landmarkers.solo, landmarkers.crowd]) landmarker.detectForVideo(canvas, clock += 1000);
   clock += 1000;
 }
 
-async function track(file, { start, end, lock, signal, onProgress }) {
+async function track(file, { hand, start, end, lock, signal, onProgress }) {
   const video = document.createElement("video");
   const url = URL.createObjectURL(file);
   try {
@@ -85,31 +86,25 @@ async function track(file, { start, end, lock, signal, onProgress }) {
     const ctx = canvas.getContext("2d");
     const base = clock;
     const samples = [];
+    // Who is locked, so that once someone is, only their box is posed (with a look around every so often).
+    const eyes = new Eyes(landmarkers);
+    const shooter = new ShooterLock(hand, canvas.width / canvas.height);
+    if (lock) shooter.tap(lock.x, lock.y);
     let checkAt = 0, crowdUntil = 0;
     for (const t of times) {
       await seek(video, t + 0.001, signal); // just past the frame boundary
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
       clock = Math.max(base + Math.round(t * 1000), clock + 1);
-      // As on the server, one tracker follows the shooter through every frame, so it keeps its bearings.
-      let pose = landmarkers.solo.detectForVideo(canvas, clock);
-      // Others are looked for now and then, and in every frame while they are there or a player is tapped.
-      if (lock || t < crowdUntil || t >= checkAt) {
-        const everyone = landmarkers.crowd.detectForVideo(canvas, clock);
+      const waiting = lock && t < lock.t;
+      const all = waiting || t >= checkAt || t < crowdUntil;
+      const poses = eyes.look(canvas, canvas.width, canvas.height, clock, t,
+        { target: waiting ? null : shooter.target, all, tap: lock && !shooter.byTap ? lock : null });
+      if (t >= checkAt) {
         checkAt = t + CHECK_S;
-        if (everyone.landmarks.length > 1) {
-          crowdUntil = t + CROWD_HOLD_S;
-          pose = everyone;
-        } else if (lock && !pose.landmarks.length) pose = everyone;
+        if (eyes.crowded) crowdUntil = t + CROWD_HOLD_S;
       }
-      // Who has the ball only matters when there is a choice, and a tap has already made it.
-      const choice = !lock && pose.landmarks.length > 1;
-      samples.push({
-        t,
-        poses: pose.landmarks.map((landmarks, i) => ({
-          landmarks, worldLandmarks: pose.worldLandmarks[i],
-          ball: choice ? heldBall(canvas, landmarks, canvas.width, canvas.height) : null,
-        })),
-      });
+      if (!waiting) shooter.select(poses, t);
+      samples.push({ t, poses });
       onProgress(samples.length / times.length);
     }
     return { samples, aspect: canvas.width / canvas.height, duration: video.duration };
@@ -170,7 +165,7 @@ export async function analyseOnDevice(file, { hand, angle, start, end, slowmo, l
   let samples, aspect, duration, shots;
   try {
     ({ samples, aspect, duration } = await track(file, {
-      start: from, end: to, lock, signal,
+      hand, start: from, end: to, lock, signal,
       onProgress: (share) => onStep(1, `Tracking 3D pose ${Math.round(share * 100)}%`),
     }));
   } catch (error) {
@@ -188,7 +183,8 @@ export async function analyseOnDevice(file, { hand, angle, start, end, slowmo, l
   const view = angle === "auto" ? videoAngle(shots.events) : angle; // one camera: one view for all its shots
   const scored = [];
   for (const event of shots.events.filter((e) => e.status === "rep")) {
-    const body = { session_id: session, hand, angle: view, aspect, clip, personal, ...shotPayload(event) };
+    const body = { session_id: session, hand, angle: view, aspect, clip, personal, ...shotPayload(event),
+      ...(hand === "auto" && { detected: event.hand }) };
     scored.push({ event, scored: await send("/api/score-rep", body, signal) });
   }
   return {

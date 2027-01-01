@@ -20,6 +20,7 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 npm install    # the pose library that live mode runs in the browser
 curl -L -o models/pose_landmarker_full.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
+curl -L -o models/efficientdet_lite0.tflite https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite
 ```
 
 ## Run

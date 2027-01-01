@@ -26,10 +26,11 @@ def phases(seq: PoseSequence, reps, hand: str) -> list[str]:
     labels = [""] * len(seq.t)
     if not reps:
         return labels
-    sig = signals(seq, hand)
-    t, knee = seq.t, sig["knee"]
+    sigs = {side: signals(seq, side) for side in {rep.hand or hand for rep in reps}}
+    t, knee = seq.t, sigs[reps[0].hand or hand]["knee"]  # the knees are the same whichever hand shoots
     previous = -np.inf
     for rep in reps:
+        sig = sigs[rep.hand or hand]
         around = (t >= rep.t_dip - 1.0) & (t <= rep.t_release)
         straight, lowest = np.percentile(knee[around], 95), knee[rep.dip]
         bent_below = min(lowest + 0.4 * (straight - lowest), straight - 10)
@@ -54,6 +55,16 @@ def phases(seq: PoseSequence, reps, hand: str) -> list[str]:
                 labels[i] = "DIP"
         previous = rep.t_release + RELEASE_AFTER_S
     return labels
+
+
+def frame_hands(reps, owner: list[int | None], hand: str) -> list[str]:
+    """The arm to highlight in each frame: its shot's, else the next shot's (the last one's after that)."""
+    other = "right" if hand == "auto" else hand
+    hands = []
+    for i, k in enumerate(owner):
+        rep = reps[k] if k is not None else next((r for r in reps if r.release >= i), reps[-1] if reps else None)
+        hands.append((rep.hand if rep else None) or other)
+    return hands
 
 
 def output_fps(seq: PoseSequence, slowmo: float) -> float:
@@ -223,9 +234,10 @@ def render(video, start, end, seq: PoseSequence, reps, hand: str, path, slowmo: 
     statuses holds one status.joint_status dict per rep, to colour that rep's skeleton.
     """
     fps = output_fps(seq, slowmo)
-    sig = signals(seq, hand)
     labels = phases(seq, reps, hand)
     owner = rep_spans(seq, reps, labels)
+    hands = frame_hands(reps, owner, hand)
+    sigs = {side: signals(seq, side) for side in set(hands)}
     writer = None
     try:
         for i, (_, frame) in enumerate(read_frames(video, start, end)):
@@ -241,7 +253,7 @@ def render(video, start, end, seq: PoseSequence, reps, hand: str, path, slowmo: 
             count = sum(rep.release <= i for rep in reps)
             k = owner[i]
             status = statuses[k] if statuses and k is not None and k < len(statuses) else None
-            writer.send(annotate(frame, seq, i, hand, sig, labels[i], count, status))
+            writer.send(annotate(frame, seq, i, hands[i], sigs[hands[i]], labels[i], count, status))
     finally:
         if writer is not None:
             writer.close()

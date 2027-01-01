@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import ingest, labels, model as models, personal as my, pipeline, pose
 from .baseline import ANGLES
+from .detect import MODEL_PATH as DETECTOR_MODEL
 from .live import build_router
 from .pose import MODEL_PATH as POSE_MODEL
 
@@ -143,10 +144,10 @@ def config():
 
 @app.post("/api/analyze")
 def analyze(file: UploadFile | None = File(None), youtube_url: str = Form(""), start: str = Form(""),
-            end: str = Form(""), hand: str = Form("right"), angle: str = Form("45"), slowmo: float = Form(1.0),
+            end: str = Form(""), hand: str = Form("auto"), angle: str = Form("45"), slowmo: float = Form(1.0),
             lock: str = Form(""), personal: str = Form("")):
     url = youtube_url.strip()
-    if hand not in ("right", "left") or angle not in (*ANGLES, "auto"):
+    if hand not in ("right", "left", "auto") or angle not in (*ANGLES, "auto"):
         raise HTTPException(422, "Unknown hand or camera angle")
     if not 1 <= slowmo <= 16:
         raise HTTPException(422, "Slow-motion factor must be between 1 and 16")
@@ -202,6 +203,13 @@ def pose_model():
     if not POSE_MODEL.exists():
         raise HTTPException(404, "Pose model missing; see README")
     return FileResponse(POSE_MODEL, media_type="application/octet-stream")
+
+
+@app.get("/models/detector.tflite")
+def detector_model():
+    if not DETECTOR_MODEL.exists():
+        raise HTTPException(404, "Object detector model missing; see README")
+    return FileResponse(DETECTOR_MODEL, media_type="application/octet-stream")
 
 
 live_router = build_router(lambda: current_model())

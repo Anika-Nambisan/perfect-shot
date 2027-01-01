@@ -8,19 +8,20 @@ export function paintFrame(ctx, { path, reps, hand }, t, rect) {
   const sample = sampleAt(path, t);
   if (!sample) return;
   const points = poseAt(path, t);
+  const side = sample.hand ?? hand; // the arm of the shot this frame belongs to
   const joints = reps[sample.rep]?.joints; // a scored shot colours its own frames
   const elbowColour = joints ? COLOURS[joints.elbow] : "#FF4D00", kneeColour = joints ? COLOURS[joints.knee] : "#DADEDE";
   let elbow = null, knee = null;
   if (points) {
-    drawBones(ctx, points, rect, Math.max(rect.width / 130, 3), hand, joints);
+    drawBones(ctx, points, rect, Math.max(rect.width / 130, 3), side, joints);
     const shown = (ids) => ids.every((j) => (points[j].visibility ?? 1) > 0.5);
-    if (shown(ARM_JOINTS[hand])) {
+    if (shown(ARM_JOINTS[side])) {
       elbow = sample.elbow;
-      drawAngle(ctx, points, rect, ARM_JOINTS[hand], elbow, elbowColour);
+      drawAngle(ctx, points, rect, ARM_JOINTS[side], elbow, elbowColour);
     }
-    if (shown(LEG[hand])) {
+    if (shown(LEG[side])) {
       knee = sample.knee;
-      drawAngle(ctx, points, rect, LEG[hand], knee, kneeColour);
+      drawAngle(ctx, points, rect, LEG[side], knee, kneeColour);
     }
   }
   drawHud(ctx, rect, { count: sample.count, phase: sample.phase, elbow, knee }, joints ? [elbowColour, kneeColour] : undefined);

@@ -28,7 +28,7 @@ def analyze(source: str, workdir: Path, model, hand="right", angle="45", start=N
     detected = angle == "auto"
     if detected:
         angle = video_angle(seq, reps)
-    shots = [(rep_metrics(seq, rep, hand), rep_sequence(seq, rep, hand)) for rep in reps]
+    shots = [(rep_metrics(seq, rep, rep.hand or hand), rep_sequence(seq, rep, rep.hand or hand)) for rep in reps]
     assessments = [coach.assess(features, sequence, angle, model, standards) for features, sequence in shots]
     statuses = [joint_status(a) for a in assessments]
     fps = overlay.output_fps(seq, slowmo)
@@ -42,7 +42,8 @@ def analyze(source: str, workdir: Path, model, hand="right", angle="45", start=N
     result = {
         "message": message,
         "reps": [{"number": rep.number, "video_time": rep.release / fps,
-                  "dip_time": rep.dip / fps, **a, "joints": joints}
+                  "dip_time": rep.dip / fps, **a, "joints": joints,
+                  "hand": rep.hand or hand, "hand_detected": hand == "auto"}
                  for rep, a, joints in zip(reps, assessments, statuses)],
         "rejected": [{"time": round(r.time, 2), "reason": r.reason} for r in rejected],
         "summary": {"count": len(reps), "make_probability": mean("make_probability"),

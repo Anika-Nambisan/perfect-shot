@@ -2,7 +2,7 @@
 import { personalShots, remember, targetsNote } from "../personal.mjs";
 import { element, request, say, settings } from "../settings.mjs";
 import { toNormalised } from "../tap.mjs";
-import { heldBall } from "./ball.mjs";
+import { Eyes } from "./detect.mjs";
 import { RepDetector } from "./detector.mjs";
 import { createLandmarkers } from "./pose.mjs";
 import { findBall, MakeJudge, WINDOW_S } from "./rim.mjs";
@@ -11,10 +11,10 @@ import { feedReps, ShooterLock } from "./tracker.mjs";
 import { missNote } from "../wording.mjs";
 
 const FLASH_MS = 2600, LEAVE_MS = 300;
-// Tracking three people costs about 3x as much as one, so only do it while others are in view.
+// Tracking three people costs about 3x as much as one, so once someone is locked others are only checked for now and then.
 const PEOPLE_CHECK_MS = 1000, CROWD_HOLD_MS = 3000;
 const JOINT_COLOUR_MS = 4000; // how long the skeleton shows how the last shot went
-const BALL_CHECK_MS = 100; // how often to look for who has the ball, while there is a choice
+const DETECT_EVERY_S = 0.1; // how often the object detector looks; frames between reuse its boxes
 const $ = (id) => document.getElementById(id);
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -187,17 +187,6 @@ function markRim() {
   });
 }
 
-// ---- who has the ball ----------------------------------------------------------------------------
-// The frame is copied off the video once, however many people are then looked at.
-const still = document.createElement("canvas");
-function findBalls(video, people) {
-  const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
-  still.width = Math.round(video.videoWidth * scale);
-  still.height = Math.round(video.videoHeight * scale);
-  still.getContext("2d", { willReadFrequently: true }).drawImage(video, 0, 0, still.width, still.height);
-  for (const person of people) person.ball = heldBall(still, person.landmarks, still.width, still.height);
-}
-
 // ---- make tracking ------------------------------------------------------------------------------
 const patch = document.createElement("canvas");
 function watchRim(video, t) {
@@ -295,25 +284,23 @@ function loop() {
   if (video.readyState >= 2 && video.currentTime !== session.lastVideoTime) {
     session.lastVideoTime = video.currentTime;
     const now = performance.now();
-    let pose;
-    const look = now < session.crowdUntil || now >= session.checkAt;
-    try { pose = landmarkers[look ? "crowd" : "solo"].detectForVideo(video, now); }
-    catch (error) {
+    session.aspect = video.videoWidth / video.videoHeight;
+    session.lockOn.aspect = session.aspect;
+    const tap = session.lockOn.pending;
+    const all = Boolean(tap) || now < session.crowdUntil || now >= session.checkAt;
+    let people;
+    try {
+      people = session.eyes.look(video, video.videoWidth, video.videoHeight, now, now / 1000,
+        { target: session.lockOn.target, all, tap });
+    } catch (error) {
       console.warn(error.message);
       stopCamera();
       failed(new Error("Pose tracking stopped unexpectedly. Try again."));
       return;
     }
-    if (look) {
+    if (now >= session.checkAt) {
       session.checkAt = now + PEOPLE_CHECK_MS;
-      if (pose.landmarks.length > 1) session.crowdUntil = now + CROWD_HOLD_MS;
-    }
-    session.aspect = video.videoWidth / video.videoHeight;
-    session.lockOn.aspect = session.aspect;
-    const people = (pose.landmarks ?? []).map((landmarks, i) => ({ landmarks, worldLandmarks: pose.worldLandmarks[i] }));
-    if (people.length > 1 && !session.lockOn.byTap && now >= session.ballAt) {
-      session.ballAt = now + BALL_CHECK_MS;
-      findBalls(video, people);
+      if (session.eyes.crowded) session.crowdUntil = now + CROWD_HOLD_MS;
     }
     const counting = session.tracking && !session.done;
     if (!counting) session.detectors.clear();
@@ -335,7 +322,7 @@ async function start() {
     id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join(""),
     hand: settings.hand, angle: settings.angle, target: settings.target, personal: personalShots(),
     reps: [], judges: [], rim: null, tracking: false, done: false, recurring: null,
-    detectors: new Map(), seen: [], checkAt: 0, crowdUntil: 0, ballAt: 0,
+    detectors: new Map(), seen: [], checkAt: 0, crowdUntil: 0, eyes: null,
     lockOn: new ShooterLock(settings.hand),
   };
   $("livefps").textContent = "";
@@ -357,6 +344,7 @@ async function start() {
     loading("Preparing coach…");
     await within(180, request("/api/warmup")); // the very first run trains the model
     if (session !== current) return;
+    current.eyes = new Eyes(landmarkers, { every: DETECT_EVERY_S });
     requestAnimationFrame(loop);
     // The pose model's first few frames are very slow; get them done before the countdown.
     await within(30, (async () => { while (session === current && current.seen.length < 4) await wait(100); })());

@@ -1,4 +1,6 @@
-// Loads MediaPipe's pose landmarker in the browser, with the same model the server uses.
+// Loads MediaPipe's pose landmarker and object detector in the browser, with the same models the server uses.
+import { BALL_SCORE, PERSON_SCORE } from "./detect.mjs";
+
 const VISION = "/vendor/tasks-vision";
 
 export async function createLandmarkers() {
@@ -11,5 +13,12 @@ export async function createLandmarkers() {
     try { return await vision.PoseLandmarker.createFromOptions(files, options("GPU")); }
     catch { return vision.PoseLandmarker.createFromOptions(files, options("CPU")); }
   };
-  return { solo: await create(1), crowd: await create(3) };
+  const finder = (delegate) => vision.ObjectDetector.createFromOptions(files, {
+    baseOptions: { modelAssetPath: "/models/detector.tflite", delegate }, runningMode: "IMAGE",
+    scoreThreshold: Math.min(PERSON_SCORE, BALL_SCORE), maxResults: 100, // no allowlist: see app/detect.py
+  });
+  let detector;
+  try { detector = await finder("GPU"); }
+  catch { detector = await finder("CPU"); }
+  return { solo: await create(1), crowd: await create(3), detector };
 }

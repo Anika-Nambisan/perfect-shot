@@ -71,11 +71,15 @@ function percentile(values, share) {
 // reps: {tDip, tRelease, tSet} in the frames' time.
 export function readouts(frames, reps, hand) {
   if (!frames.length) return [];
-  const { t, elbow, knee, overShoulder } = signals(frames, hand);
+  const sigs = {};
+  const armOf = (side) => (sigs[side] ??= signals(frames, side));
+  const other = hand === "auto" ? "right" : hand;
+  const { t, knee } = armOf(other); // the knees are the same whichever hand shoots
   const n = t.length, phase = Array(n).fill(""), owner = Array(n).fill(null);
   const indexOf = (time) => t.reduce((best, x, i) => (Math.abs(x - time) < Math.abs(t[best] - time) ? i : best), 0);
   let previous = -Infinity;
   reps.forEach((rep, k) => {
+    const { overShoulder } = armOf(rep.hand ?? other);
     const dip = indexOf(rep.tDip);
     const straight = percentile(knee.filter((_, i) => t[i] >= rep.tDip - 1 && t[i] <= rep.tRelease), 0.95);
     const bent = Math.min(knee[dip] + 0.4 * (straight - knee[dip]), straight - 10);
@@ -99,10 +103,15 @@ export function readouts(frames, reps, hand) {
     while (start > 0 && phase[start - 1] === "DIP") start--;
     for (let i = start; i < n && t[i] <= rep.tRelease + FOLLOW_S; i++) owner[i] = k;
   });
-  return frames.map((_, i) => ({
-    elbow: elbow[i], knee: knee[i], phase: phase[i], rep: owner[i],
-    count: reps.filter((r) => r.tRelease <= t[i] + 1e-6).length,
-  }));
+  // The arm of each frame: its shot's, else the next shot's (the last one's after that), as app/overlay.py.
+  return frames.map((_, i) => {
+    const shot = reps[owner[i]] ?? reps.find((r) => r.tRelease >= t[i] - 1e-6) ?? reps.at(-1);
+    const side = shot?.hand ?? other;
+    return {
+      hand: side, elbow: armOf(side).elbow[i], knee: knee[i], phase: phase[i], rep: owner[i],
+      count: reps.filter((r) => r.tRelease <= t[i] + 1e-6).length,
+    };
+  });
 }
 
 // The tapped person in every sample: found at the tap, then followed by where they were, both ways in time.
@@ -157,7 +166,7 @@ export const videoAngle = (events) => detectAngle(
 // shots: [{event, scored}]. Times are in seconds of the video file, which is what the replay plays.
 export function buildResult(shots, events, { angle, angleDetected = false, model, start = 0, slowmo = 1, found = true }) {
   const reps = shots.map(({ event, scored }, i) => {
-    const { rep_id, recurring, angle: _, angle_detected: __, ...assessment } = scored;
+    const { rep_id, recurring, angle: _, angle_detected: __, ...assessment } = scored; // hand, hand_detected too
     return {
       number: i + 1, rep_id,
       dip_time: start + event.tDip * slowmo, video_time: start + event.tRelease * slowmo,

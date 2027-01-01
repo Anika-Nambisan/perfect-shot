@@ -18,42 +18,38 @@ def body(x, y=0.6, torso=0.1, lift=-1.0, score=1.0):
     return tracking.Person((x, y), torso, (x - 0.04, y - 2 * torso, x + 0.04, y + 1.8 * torso), lift, score)
 
 
-def scene(seconds=4.0, fps=3.0):
-    """A seated spectator (big), a standing coach, and a smaller shooter who raises the ball twice."""
-    out = []
-    for t in np.arange(0, seconds, 1 / fps):
+def scene(seconds=4.0, fps=5.0, caught=False):
+    """(frames, samples): a seated spectator (big), a coach, and a smaller shooter who raises an arm twice."""
+    frames, samples = [], []
+    for i, t in enumerate(np.arange(0, seconds, 1 / fps)):
         lift = 1.2 if 1.0 <= t < 1.7 or 3.0 <= t < 3.7 else -0.8
-        out.append((float(t), [body(0.8, 0.85, 0.16), body(0.55, 0.6, 0.11), body(0.25 + 0.02 * t, lift=lift)]))
-    return out
+        people = [body(0.8, 0.85, 0.16), body(0.55, 0.6, 0.11), body(0.25 + 0.02 * t, lift=lift)]
+        frames.append((float(t), [(p.box, 0.9) for p in people], []))
+        samples.append((i, float(t), people))
+    return frames, samples
 
 
-def test_chooses_the_shooter_over_bystanders():
-    track = tracking.choose(scene(), ASPECT)
-    assert len(track) == 12 and all(p.hip[0] < 0.4 for _, p in track)
-    assert tracking.confident(track, scene(), ASPECT) and tracking.is_crowd(scene())
+def test_follows_the_shooter_over_bystanders():
+    got = tracking.follow_boxes(*scene(), ASPECT)
+    assert len(got) == 20 and all(box[0] < 0.4 for box in got)  # also before the first raise
 
 
 def test_held_up_arm_is_not_a_shot():
     still = [(t / 3, body(0.5, lift=1.5)) for t in range(9)]
-    assert tracking.shooting_score(still) == 0
+    assert tracking.raises(still) == []
 
 
-def test_duplicates_tap_and_stitching():
+def test_duplicates_and_tap():
     assert len(tracking.dedupe([body(0.3, score=0.6), body(0.302)], ASPECT)) == 1
     people = [body(0.8, 0.85, 0.16), body(0.25)]
     assert tracking.under_tap(people, 0.25, 0.55, ASPECT) == 1
     assert tracking.under_tap(people, 0.55, 0.1, ASPECT) == -1
-    lost = [(t / 3, [body(0.3, lift=1.0 if t == 1 else -1)]) for t in range(4)]
-    back = [(4 + t / 3, [body(0.4)]) for t in range(4)]  # seen again after a gap: same player
-    assert len(tracking.choose(lost + back, ASPECT)) == 8
 
 
-def test_expected_position_and_crop():
-    track = tracking.choose(scene(), ASPECT)
-    where = tracking.expected(track, [0.0, 0.5, 30.0])
-    assert where[2] is None and where[0][1][0] == pytest.approx(0.25)
+def test_crop_holds_still_and_contains_the_box():
+    where = [(body(0.25).box,), (body(0.255).box,), None]
     windows = tracking.windows(where, [0.0, 0.5, 30.0], ASPECT)
-    assert windows[2] is None and windows[0] == windows[1]  # the crop holds still
+    assert windows[2] is None and windows[0] == windows[1]
     box = where[0][0]
     assert windows[0][0] < box[0] and windows[0][1] < box[1] and windows[0][2] > box[2] and windows[0][3] > box[3]
 
@@ -87,7 +83,6 @@ def test_frames_are_shrunk_and_capped_at_15_fps(tmp_path):
 
 def test_split_across_processes_from_a_thread(tmp_path, monkeypatch):
     monkeypatch.setenv("PERFECT_SHOT_WORKERS", "2")
-    monkeypatch.setattr(pose, "STEADY_SHARE", 0.0)  # nobody is in the picture: split anyway
     monkeypatch.setattr(pose, "_pool", None)
     video = make_video(tmp_path / "a.mp4", 8, "320x240")
     out, counts = [], []

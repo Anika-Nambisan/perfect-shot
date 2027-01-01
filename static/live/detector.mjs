@@ -13,6 +13,11 @@ const CONFIRM_S = 0.45; // wait this long after the fastest frame, so the releas
 const HOLD_S = 0.5, HOLD_GAP_S = 0.15;
 const SEND_BEFORE_S = 0.6, SEND_AFTER_S = HOLD_S + 0.15;
 
+// Telling the shooting hand from the guide hand (see pickHand).
+const HAND_AROUND_S = 0.35, HAND_FOLLOW_S = 0.45, HAND_LOADED_S = [0.27, 0.06];
+const CLEAR_ARM = 0.7;
+export const UNSURE_HAND = "Couldn't tell the shooting hand: one arm was hidden. Film from your shooting side";
+
 const NOSE = 0;
 const SIDE = {
   left: { shoulder: 11, elbow: 13, wrist: 15, hip: 23, knee: 25, ankle: 27 },
@@ -148,7 +153,53 @@ function visibilityProblem(frames, hand, dip, release) {
   return Math.min(...legs) < MIN_VISIBILITY ? "Keep your feet in the frame" : null;
 }
 
+const mean = (values) => values.reduce((sum, v) => sum + v, 0) / values.length;
+
+// Which arm shot the ball released at t0. The same rules as pick_hand in app/events.py, where they are explained.
+export function pickHand(frames, t0) {
+  const t = frames.map((f) => f.t);
+  const where = (test) => t.map((_, i) => i).filter((i) => frames[i].valid && test(t[i]));
+  const around = where((x) => Math.abs(x - t0) <= HAND_AROUND_S);
+  const follow = where((x) => x >= t0 && x <= t0 + HAND_FOLLOW_S);
+  const loaded = where((x) => x >= t0 - HAND_LOADED_S[0] && x <= t0 - HAND_LOADED_S[1]);
+  if (!around.length || !follow.length) return "right";
+  const torso = Math.max(median(where(() => true).map((i) => Math.abs(
+    (frames[i].image[23][1] + frames[i].image[24][1]) / 2 - (frames[i].image[11][1] + frames[i].image[12][1]) / 2))), 1e-6);
+  const arms = {};
+  for (const name of ["right", "left"]) {
+    const side = SIDE[name], { elbow } = signals(frames, name), speed = gradient(elbow, t);
+    const above = (i) => (frames[i].image[NOSE][1] - frames[i].image[side.wrist][1]) / torso;
+    arms[name] = {
+      seen: mean(around.map((i) => Math.min(...[side.shoulder, side.elbow, side.wrist].map((j) => frames[i].vis[j])))),
+      height: Math.max(...around.map(above)) + mean(follow.map(above)),
+      bend: loaded.length ? mean(loaded.map((i) => elbow[i])) : 0,
+      speed: Math.max(...around.map((i) => speed[i])),
+    };
+  }
+  const { right, left } = arms;
+  if (Math.min(right.seen, left.seen) < MIN_VISIBILITY) {
+    const clearest = right.seen >= left.seen ? "right" : "left";
+    return arms[clearest].seen >= CLEAR_ARM ? clearest : null;
+  }
+  const score = right.height - left.height + (left.bend - right.bend) / 200 + (right.speed - left.speed) * 1e-4;
+  return score >= 0 ? "right" : "left";
+}
+
+// [fastest, release] frames of the arm's extension while its wrist is over the head, or null.
+function releaseOf({ t, elbow }, above, first, last) {
+  const speed = gradient(elbow, t);
+  const span = range(first, last).filter((i) => above[i] && t[i] - t[first] <= RELEASE_SEARCH_S);
+  if (!span.length) return null;
+  const fastest = argBest(span, (i) => speed[i]);
+  if (speed[fastest] < MIN_EXTENSION_SPEED) return null;
+  const follow = range(fastest, t.length - 1).filter((i) => t[i] - t[fastest] <= 0.3 && above[i]);
+  const most = Math.max(...follow.map((i) => elbow[i]));
+  const release = follow.find((i) => elbow[i] >= most - 5);
+  return elbow[release] >= MIN_RELEASE_ELBOW ? [fastest, release] : null;
+}
+
 export class RepDetector {
+  // hand: "right", "left", or "auto" to tell it for each shot.
   constructor(hand) {
     this.hand = hand;
     this.frames = [];
@@ -171,26 +222,37 @@ export class RepDetector {
   find(now) {
     if (this.frames.length < 5) return null;
     const clean = smooth(this.frames);
-    const sig = signals(clean, this.hand);
-    const { t, valid, overHead, overShoulder, elbow, knee } = sig;
-    const speed = gradient(elbow, t);
-    const above = t.map((_, i) => valid[i] && overHead[i] > 0);
+    const sigs = Object.fromEntries((this.hand === "auto" ? ["right", "left"] : [this.hand])
+      .map((side) => [side, signals(clean, side)]));
+    const overBy = Object.fromEntries(Object.entries(sigs)
+      .map(([side, { t, valid, overHead }]) => [side, t.map((_, i) => valid[i] && overHead[i] > 0)]));
+    const { t, valid } = Object.values(sigs)[0];
+    const above = t.map((_, i) => Object.values(overBy).some((over) => over[i]));
 
     for (const [first, last] of segments(t, above)) {
       if (t[first] - this.lastRelease < COOLDOWN_S || t[first] <= this.ignored) continue;
-      const span = range(first, last).filter((i) => above[i] && t[i] - t[first] <= RELEASE_SEARCH_S);
-      const fastest = argBest(span, (i) => speed[i]);
-      if (speed[fastest] < MIN_EXTENSION_SPEED || now - t[fastest] < CONFIRM_S) continue;
-      const follow = range(fastest, t.length - 1).filter((i) => t[i] - t[fastest] <= 0.3 && above[i]);
-      const most = Math.max(...follow.map((i) => elbow[i]));
-      const release = follow.find((i) => elbow[i] >= most - 5);
-      if (elbow[release] < MIN_RELEASE_ELBOW) continue;
+      const found = Object.entries(sigs)
+        .map(([side, sig]) => [side, releaseOf(sig, overBy[side], first, last)]).filter(([, frames]) => frames);
+      if (!found.length || found.some(([, [fastest]]) => now - t[fastest] < CONFIRM_S)) continue;
+      let hand = this.hand;
+      if (hand === "auto") {
+        const t0 = Math.min(...found.map(([, [, release]]) => t[release]));
+        if (now - t0 < HAND_FOLLOW_S) continue; // the follow-through tells the arms apart
+        hand = pickHand(clean, t0);
+      }
+      const unsure = hand === null;
+      if (unsure) [[hand]] = found; // still a shot: the checks below run on either arm that extended
+      const release = found.find(([side]) => side === hand)?.[1][1];
+      if (release === undefined) continue; // the shooting arm never extended; the other one's motion is not a shot
+      const sig = sigs[hand];
+      const { overShoulder, elbow, knee } = sig;
 
       const from = Math.max(t[release] - DIP_LOOKBACK_S, this.lastRelease);
       const window = range(0, release).filter((i) => t[i] >= from && t[i] <= t[release] - MIN_DRIVE_S && valid[i]);
       const lowest = Math.min(...window.map((i) => knee[i]));
       const dip = window.filter((i) => knee[i] <= lowest + 2).pop() ?? 0;
-      const problem = dip === 0 ? "Start a moment before your dip" : visibilityProblem(clean, this.hand, dip, release);
+      const problem = dip === 0 ? "Start a moment before your dip"
+        : unsure ? UNSURE_HAND : visibilityProblem(clean, hand, dip, release);
       if (!problem && !legDrive(sig, dip, release)) {
         if (now - t[release] < FOLLOW_S) continue; // the legs may not have finished
         this.ignored = t[release]; // no cooldown: a shot often follows a catch straight away
@@ -206,7 +268,7 @@ export class RepDetector {
       const start = t.findIndex((x) => x >= t[dip] - SEND_BEFORE_S);
       const sent = this.frames.slice(start).filter((f) => f.t <= t[release] + SEND_AFTER_S);
       return {
-        status: "rep", tDip: t[dip], tSet: t[setPoint], tRelease: t[release],
+        status: "rep", hand, tDip: t[dip], tSet: t[setPoint], tRelease: t[release],
         frames: sent, dip: dip - start, set_point: setPoint - start, release: release - start,
       };
     }

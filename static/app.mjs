@@ -106,7 +106,7 @@ onSettingsChange(() => {
   paintTargets();
   refreshModel();
   const live = settings.mode === "reps";
-  $("setup").classList.toggle("hidden", !live); // Slump-Buster keeps hand and angle inside its form
+  $("setup").classList.toggle("hidden", !live); // Slump-Buster tells the hand and angle by itself
   $("livepanel").classList.toggle("hidden", !live);
   $("form").classList.toggle("hidden", live);
   if (!live) { $("summary").classList.add("hidden"); stopLive(); }
@@ -156,7 +156,11 @@ function shotCard(rep, open) {
   button.setAttribute("aria-expanded", open);
   const chevron = element("span", "chevron", "");
   chevron.setAttribute("aria-hidden", "true");
-  button.append(element("span", "flex-1 font-semibold", `${rep.number}. ${rep.fix.cue}`),
+  const title = element("span", "flex-1 font-semibold", `${rep.number}. ${rep.fix.cue}`);
+  if (rep.hand_detected) {
+    title.append(element("span", "block text-xs font-normal text-slate", `Detected: ${rep.hand === "left" ? "Left" : "Right"}-hand`));
+  }
+  button.append(title,
     element("span", "shrink-0", `${rep.similarity} / 100`), chevron);
   body.append(element("p", "font-semibold", rep.fix.text),
     element("p", "text-xs text-slate", `AI Make Estimate for this shot: ${rep.make_probability}%`),
@@ -404,7 +408,7 @@ $("form").addEventListener("submit", async (event) => {
     return;
   }
   const fields = {
-    hand: settings.hand, angle: "auto", lock: file ? lock : null, personal: personalShots(),
+    hand: "auto", angle: "auto", lock: file ? lock : null, personal: personalShots(),
     start: body.get("start").trim(), end: body.get("end").trim(), slowmo: Number(body.get("slowmo")),
   };
   body.set("hand", fields.hand);

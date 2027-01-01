@@ -19,6 +19,13 @@ MIN_HIP_RISE = 0.15         # torso heights the hips climb in the picture from t
 MIN_KNEE_EXTENSION = 30.0   # deg
 FOLLOW_S = 0.3              # the legs may still be driving this long after release
 NO_DRIVE = "No leg drive: looks like a catch or a practice motion"
+HANDS = ("right", "left")
+# Telling the shooting hand from the guide hand (see pick_hand).
+HAND_AROUND_S = 0.35        # the window around release that wrist height and elbow speed peak in
+HAND_FOLLOW_S = 0.45        # the follow-through, whose mean wrist height counts
+HAND_LOADED_S = (0.27, 0.06)  # seconds before release: how bent each elbow is just before it extends
+CLEAR_ARM = 0.7             # with the other arm hidden, an arm seen this well is taken to be the shooting one
+UNSURE_HAND = "Couldn't tell the shooting hand: one arm was hidden. Film from your shooting side"
 
 
 @dataclass
@@ -30,6 +37,7 @@ class Rep:
     t_dip: float
     t_set: float
     t_release: float
+    hand: str | None = None
 
 
 @dataclass
@@ -89,15 +97,71 @@ def leg_drive(seq: PoseSequence, sig: dict, dip: int, release: int) -> bool:
     return bool(rise >= MIN_HIP_RISE or sig["knee"][after].max() - sig["knee"][dip] >= MIN_KNEE_EXTENSION)
 
 
+def pick_hand(seq: PoseSequence, t0: float) -> str | None:
+    """Which arm shot the ball released at t0: "right", "left", or None if it cannot be told.
+
+    The shooting wrist ends higher above the head (in torso heights, in the picture) through release and
+    follow-through, and its elbow is more bent just before it extends. Peak elbow speed only breaks a near
+    tie: the guide hand's is often as high. 3D wrist height is not used, as depth puts a far arm too high.
+
+    A hidden arm's position is a guess, so then nothing is compared: a clearly seen arm is taken, and with
+    neither clear the answer is None rather than the guide hand.
+    """
+    t, image, valid = seq.t, seq.image, seq.valid
+    around = valid & (np.abs(t - t0) <= HAND_AROUND_S)
+    follow = valid & (t >= t0) & (t <= t0 + HAND_FOLLOW_S)
+    loaded = valid & (t >= t0 - HAND_LOADED_S[0]) & (t <= t0 - HAND_LOADED_S[1])
+    if not around.any() or not follow.any():
+        return "right"
+    hips = image[:, [g.HIP["left"], g.HIP["right"]], 1].mean(1)
+    shoulders = image[:, [g.SHOULDER["left"], g.SHOULDER["right"]], 1].mean(1)
+    torso = max(float(np.median(np.abs(hips - shoulders)[valid])), 1e-6)
+    seen, height, bend, speed = {}, {}, {}, {}
+    for side in HANDS:
+        arm = [g.SHOULDER[side], g.ELBOW[side], g.WRIST[side]]
+        seen[side] = float(seq.vis[around][:, arm].min(1).mean())
+        above = (image[:, g.NOSE, 1] - image[:, g.WRIST[side], 1]) / torso
+        height[side] = float(above[around].max() + above[follow].mean())
+        elbow = signals(seq, side)["elbow"]
+        bend[side] = float(elbow[loaded].mean()) if loaded.any() else 0.0
+        speed[side] = float(np.gradient(elbow, t)[around].max())
+    if min(seen.values()) < MIN_VISIBILITY:
+        clearest = max(HANDS, key=seen.get)
+        return clearest if seen[clearest] >= CLEAR_ARM else None
+    score = (height["right"] - height["left"] + (bend["left"] - bend["right"]) / 200
+             + (speed["right"] - speed["left"]) * 1e-4)
+    return "right" if score >= 0 else "left"
+
+
+def _release(t: np.ndarray, sig: dict, above: np.ndarray, first: int, last: int) -> tuple[int, int] | None:
+    """(fastest, release) frames of the arm's extension while its wrist is over the head, or None."""
+    elbow = sig["elbow"]
+    speed = np.gradient(elbow, t)
+    span = np.arange(first, last + 1)
+    span = span[above[span] & (t[span] - t[first] <= RELEASE_SEARCH_S)]
+    if not len(span):
+        return None
+    fastest = span[np.argmax(speed[span])]
+    if speed[fastest] < MIN_EXTENSION_SPEED:
+        return None
+    follow = np.arange(fastest, len(t))
+    follow = follow[(t[follow] - t[fastest] <= 0.3) & above[follow]]
+    release = int(follow[np.argmax(elbow[follow] >= elbow[follow].max() - 5.0)])
+    return (int(fastest), release) if elbow[release] >= MIN_RELEASE_ELBOW else None
+
+
 def detect_reps(seq: PoseSequence, hand: str = "right") -> tuple[list[Rep], list[Rejected]]:
-    """Expects a smoothed sequence (see detect)."""
+    """Expects a smoothed sequence (see detect).
+
+    hand "auto" tells the shooting hand for each shot. Both arms share one pass, so a two-hand
+    follow-through is one shot with one cooldown.
+    """
     t = seq.t
     if len(t) < 5 or not seq.valid.any():
         return [], []
-    sig = signals(seq, hand)
-    knee, elbow = sig["knee"], sig["elbow"]
-    speed = np.gradient(elbow, t)
-    above = seq.valid & (sig["over_head"] > 0)
+    sigs = {side: signals(seq, side) for side in (HANDS if hand == "auto" else (hand,))}
+    over = {side: seq.valid & (sig["over_head"] > 0) for side, sig in sigs.items()}
+    above = np.logical_or.reduce(list(over.values()))
 
     reps: list[Rep] = []
     rejected: list[Rejected] = []
@@ -105,23 +169,26 @@ def detect_reps(seq: PoseSequence, hand: str = "right") -> tuple[list[Rep], list
     for first, last in _segments(t, above):
         if t[first] - last_release < COOLDOWN_S:
             continue
-        span = np.arange(first, last + 1)
-        span = span[above[span] & (t[span] - t[first] <= RELEASE_SEARCH_S)]
-        fastest = span[np.argmax(speed[span])]
-        if speed[fastest] < MIN_EXTENSION_SPEED:
+        found = {side: _release(t, sig, over[side], first, last) for side, sig in sigs.items()}
+        found = {side: frames for side, frames in found.items() if frames}
+        if not found:
             continue
-        follow = np.arange(fastest, len(t))
-        follow = follow[(t[follow] - t[fastest] <= 0.3) & above[follow]]
-        release = int(follow[np.argmax(elbow[follow] >= elbow[follow].max() - 5.0)])
-        if elbow[release] < MIN_RELEASE_ELBOW:
+        side = pick_hand(seq, min(t[r] for _, r in found.values())) if hand == "auto" else hand
+        unsure = side is None
+        if unsure:  # still a shot: the checks below run on either arm that extended
+            side = next(iter(found))
+        if side not in found:  # the shooting arm never extended; the other one's motion is not a shot
             continue
+        release = found[side][1]
+        sig = sigs[side]
+        knee, elbow = sig["knee"], sig["elbow"]
 
         # Stop short of the release: knees can bend again in the air, which is not a dip.
         window = np.flatnonzero((t >= max(t[release] - DIP_LOOKBACK_S, last_release))
                                 & (t <= t[release] - MIN_DRIVE_S) & seq.valid)
         # Last frame near the minimum = the moment the legs start driving up.
         dip = int(window[np.flatnonzero(knee[window] <= knee[window].min() + 2.0)[-1]]) if len(window) else 0
-        problem = _visibility_problem(seq, hand, dip, release) if dip else None
+        problem = (UNSURE_HAND if unsure else _visibility_problem(seq, side, dip, release)) if dip else None
         if dip and not problem and not leg_drive(seq, sig, dip, release):
             # no cooldown: a shot often follows a catch straight away
             rejected.append(Rejected(float(t[release]), NO_DRIVE))
@@ -139,7 +206,7 @@ def detect_reps(seq: PoseSequence, hand: str = "right") -> tuple[list[Rep], list
         pool = loaded if len(loaded) else rising
         set_point = int(pool[np.argmin(elbow[pool])])
         reps.append(Rep(len(reps) + 1, dip, set_point, release,
-                        float(t[dip]), float(t[set_point]), float(t[release])))
+                        float(t[dip]), float(t[set_point]), float(t[release]), side))
     return reps, rejected
 
 

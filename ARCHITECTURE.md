@@ -8,7 +8,8 @@ video file (on the device)
   -> skeleton over the video  static/replay.mjs
 
 YouTube link, or a video the browser cannot read (uploaded)
-  -> 3D pose per frame        app/pose.py      (MediaPipe)
+  -> people and balls         app/detect.py    (MediaPipe ObjectDetector)
+  -> 3D pose of the shooter   app/pose.py      (MediaPipe)
   -> dip, set point, release  app/events.py
   -> measurements + sequence  app/metrics.py, app/sequence.py
   -> compare with baseline    app/baseline.py  (config/baseline_standards.json)
@@ -27,6 +28,7 @@ live camera (Rep-Counter)
 | Library | Job |
 |---|---|
 | MediaPipe Pose Landmarker | Finds 33 body points in each frame, in 3D |
+| MediaPipe Object Detector | Finds people and basketballs, to pick and box the shooter |
 | OpenCV | Reads video (respecting phone rotation) and draws the skeleton |
 | NumPy | Geometry and smoothing |
 | PyTorch | The make-probability network |
@@ -38,15 +40,27 @@ live camera (Rep-Counter)
 
 Before tracking, ffmpeg turns every clip into H.264 at 15 FPS with a longer side of at most 960 px, cut to the chosen
 range, so HEVC, VP9 and 4K footage all decode quickly. Models are loaded once per process and reused. On a Mac they run
-on the GPU (`PERFECT_SHOT_GPU=0` forces the CPU); GPU and CPU joints can differ where the shooter is hard to see.
-MediaPipe can report up to three people. A first pass looks at about 3 frames a second, links people from frame to
-frame by where their hips are, and picks the one whose wrist rises above their head (`app/tracking.py`; the live screen
-applies the same rules in `static/live/tracker.mjs`, keeping a separate shot detector for each person in view). Tapping a person overrides the choice. Each frame is then tracked
-for one person only, and longer videos are split across processes. The first pass overrides ordinary tracking only when
-there is a crowd and it is confident, because it often cannot see small, far-off players at all.
+on the GPU (`PERFECT_SHOT_GPU=0` forces the CPU); GPU and CPU results can differ where the shooter is hard to see.
 
-Tracking three people costs about three times as much as one, so the live screen tracks one, checks for others once a
-second, and tracks three only while there are others in view.
+1. **Detect.** MediaPipe's ObjectDetector (EfficientDet-Lite0, float16, 7.3 MB) finds `person` and `sports ball` boxes
+   in every frame (`app/detect.py`). It sees a 320 x 320 copy of the picture, so small or blurred balls are often missed.
+2. **Look.** About 3 frames a second, each person box (the four biggest, plus any with a ball) is posed on its own.
+   A ball at someone's wrists or chest is theirs.
+3. **Follow.** Boxes are linked over time by overlap and centre distance, and each track is ranked over its whole life:
+   first by how often it takes a ball up, then by size, raised by arms going above the head and by having a ball, and
+   lowered when the pose model rarely finds a body in it (`app/tracking.py`). Each frame takes the best track in view,
+   coasting for up to 1 s over a missed detection. With no ball ever detected, size and arm raises decide.
+4. **Pose.** The box is joined with its neighbours in time (3 frames each side), grown by 15% on each side, and everything outside it is
+   blacked out. A frame with no person box is not posed, so the skeleton cannot land on the background or a net.
+   The price: a player the detector does not see is not tracked at all.
+
+A tap overrides the choice: the tapped person is followed on their own box, or on a crop around their last position
+when the detector misses them.
+
+The browser (`static/live/detect.mjs`) cannot look ahead, so it keeps the earlier causal lock (`tracker.mjs`): ball
+taken up, else arm above the head. Once someone is locked only their box is posed, with a look at up to three people
+about once a second; before that, up to three boxes are posed. The live screen runs the detector every 100 ms. It can
+pick differently from the server.
 
 A video file picked in the browser is not uploaded. The page seeks through it, tracks it with the same `full` pose
 model, and sends only the landmarks around each shot; the replay is the local file with the skeleton on a canvas.
@@ -93,7 +107,15 @@ For joint B between points A and C: `angle = arccos( (A-B)·(C-B) / (|A-B| |C-B|
 heights. Lengths are divided by the torso length (median over the clip), which cancels height and camera distance.
 
 ### Finding a shot
-MediaPipe cannot see the ball, so everything is inferred from the body.
+The ball is only used to choose the shooter, so shots are inferred from the body.
+
+Slump-Buster does not ask which hand shoots: `detect_reps(seq, "auto")` (`RepDetector("auto")`) tells it for each
+shot with `pick_hand`. One pass watches both arms, so a two-hand follow-through is one shot. The shooting arm is the
+one whose wrist ends higher in the picture through release and follow-through and whose elbow is more bent just before
+it extends; peak elbow speed only breaks a near tie, and 3D wrist height is not used, because on real clips both
+often favoured the guide arm. With one arm hidden, a clearly seen arm is taken; with neither clear, the shot is
+skipped. The rule was set on a few clips (left-handers only as mirrored copies). Filmed from the guide-hand side or
+behind, it can name the guide hand. Live Rep-Counter and the harvest scripts use the chosen hand.
 
 1. **Rep gate:** the shooting wrist rises above the nose. After a shot, a 2.5 s cooldown applies.
 2. **Release:** the moment the elbow is extending fastest (at least 90°/s), refined to the first frame within 5° of
@@ -347,10 +369,9 @@ summary. Makes and misses are saved to `data/real_shots/` and used the next time
 * Make tracking has only been unit-tested with made-up ball paths, never on real ball footage. A ball passing in
   front of the net can read as a make, and an orange shirt near the rim can confuse it.
 * From the 90° Side (Preferred) spot you stand 6 m or more away and appear small, so form readings there are less trustworthy.
-* Choosing the shooter in a crowd is unreliable for small, distant players: on one courtside clip the track still
-  drifted to a coach or a seated man late on. Tap-to-lock results can depend on the moment you tap.
-* In live mode with a crowd in view, a bystander who raises an arm can take the lock and a shot goes uncounted (seen on
-  a courtside clip: 1 of 2 counted without a tap, 2 of 2 after tapping the shooter).
+* The object detector misses most balls in some footage (none at all on one highlight clip), and small or blurred
+  players in some frames. Choosing the shooter in a crowd then rests on arm raises and size, and stays unreliable.
+  Tap-to-lock results can depend on the moment you tap.
 * Tapping a player in an uploaded video is sensitive to the moment tapped, and can find fewer shots than no tap.
 * Training labels come from whoever uses the app, so wrong labels teach the model wrong things. The Brier gate only
   catches damage it can measure, and checks real shots only once there are 50.

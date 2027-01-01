@@ -11,6 +11,14 @@ const BALL_BEFORE_S = 1.2; // a ball seen this long before an arm goes up belong
 const BALL_MOVED = 0.3; // torso lengths a held ball travels on the way up; an orange sign stays put
 const WRIST = { left: 15, right: 16 };
 
+export function iou(a, b) {
+  const wide = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+  const high = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+  if (wide <= 0 || high <= 0) return 0;
+  const both = wide * high;
+  return both / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - both);
+}
+
 export function person(pose, hand, aspect) {
   const points = pose.landmarks;
   const visibility = (j) => points[j].visibility ?? 1;
@@ -20,13 +28,14 @@ export function person(pose, hand, aspect) {
   let seen = points.filter((_, j) => visibility(j) > 0.5);
   if (!seen.length) seen = points;
   const xs = seen.map((p) => p.x), ys = seen.map((p) => p.y);
-  const wrist = WRIST[hand];
+  const wrists = WRIST[hand] ? [WRIST[hand]] : Object.values(WRIST); // an unknown hand: either
+  const lifts = wrists.filter((w) => visibility(w) > 0.5).map((w) => (points[0].y - points[w].y) / torso);
   return {
     hip, torso,
     box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
-    lift: visibility(wrist) > 0.5 ? (points[0].y - points[wrist].y) / torso : null,
+    lift: lifts.length ? Math.max(...lifts) : null,
     score: points.reduce((sum, _, j) => sum + visibility(j), 0) / points.length,
-    ball: pose.ball ?? null, // {x, y} of a ball in their hands, see ball.mjs
+    ball: pose.ball ?? null, // {x, y} of a ball at their wrists or chest, see detect.mjs
   };
 }
 
@@ -48,6 +57,9 @@ export class ShooterLock {
   }
 
   get locked() { return this.lockedTrack !== null; }
+
+  // The box of the locked shooter when last seen, to keep looking there; null while nobody is locked.
+  get target() { return this.lockedTrack?.person.box ?? null; }
 
   // Changes when select() starts following someone else: reset the rep detector then.
   get trackId() { return this.current ? this.current.id : -1; }
@@ -85,7 +97,9 @@ export class ShooterLock {
       for (const item of found) {
         const moved = this.distance(track.person.hip, item.person.hip);
         const size = item.person.torso / track.person.torso;
-        if (moved <= reach && size >= 0.6 && size <= 1.7) pairs.push({ cost: moved / reach, track, item });
+        if (moved <= reach && size >= 0.6 && size <= 1.7) {
+          pairs.push({ cost: moved / reach + 0.5 * (1 - iou(track.person.box, item.person.box)), track, item });
+        }
       }
     }
     const taken = new Set();

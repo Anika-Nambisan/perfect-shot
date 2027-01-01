@@ -14,6 +14,7 @@ concurrency:
 
 env:
   POSE_MODEL_URL: https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
+  DETECTOR_MODEL_URL: https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/latest/efficientdet_lite0.tflite
 
 jobs:
   test:
@@ -49,6 +50,15 @@ jobs:
       - name: Download the pose model
         if: steps.pose.outputs.cache-hit != 'true'
         run: curl -fsSL --retry 3 -o models/pose_landmarker_full.task "$POSE_MODEL_URL"
+      - name: Cache the object detector model
+        id: detector
+        uses: actions/cache@v4
+        with:
+          path: models/efficientdet_lite0.tflite
+          key: efficientdet-lite0-float16-v1
+      - name: Download the object detector model
+        if: steps.detector.outputs.cache-hit != 'true'
+        run: curl -fsSL --retry 3 -o models/efficientdet_lite0.tflite "$DETECTOR_MODEL_URL"
       - name: Test
         run: pytest
       - name: Training smoke test (model export and eval_report.json)
@@ -76,6 +86,7 @@ jobs:
           curl -fs http://localhost:8000/api/model-status | grep -q '"enabled":false'
           curl -fs http://localhost:8000/api/warmup
           curl -fsI http://localhost:8000/models/pose.task >/dev/null || curl -fs -o /dev/null http://localhost:8000/models/pose.task
+          curl -fs -o /dev/null http://localhost:8000/models/detector.tflite
           curl -fs -o /dev/null http://localhost:8000/vendor/tasks-vision/vision_bundle.mjs
       - name: Container logs
         if: always()
