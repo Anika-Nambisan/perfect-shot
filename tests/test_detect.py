@@ -58,17 +58,23 @@ def middle(b):
     return (b[0] + b[2]) / 2
 
 
-def test_the_ball_outweighs_size_and_the_box_coasts_over_a_miss():
+def posed_boxes(frames, samples):
+    """The box posed in each frame when nobody tapped; everyone keeps their own colours by where they are."""
+    colour = lambda b: np.eye(128)[[int(middle(b) > 0.5), 64 + int(middle(b) > 0.5)]].sum(0)
+    rows = [(i, t, people, balls, [colour(b) for b, _ in people]) for i, (t, people, balls) in enumerate(frames)]
+    return pose._plan(rows, samples, [t for t, _, _ in frames], ASPECT)["boxes"]
+
+
+def test_the_ball_outweighs_size_and_a_miss_is_bridged():
     held = lambda i: [(0.25 + 0.002 * i, 0.5)] if i < 4 else []
-    got = tracking.follow_boxes(*court(30, held, gone=range(10, 16)), ASPECT)
-    assert all(middle(b) < 0.4 for b in got)  # never the bigger bystander
-    assert got[12] == got[9]  # coasting on the last box
+    got = posed_boxes(*court(30, held, gone=range(10, 16)))
+    assert all(middle(b) < 0.4 for b in got)  # never the bigger bystander, also while undetected
 
 
 def test_no_ball_and_no_raise_takes_the_biggest_and_a_long_loss_gives_up():
-    assert middle(tracking.follow_boxes(*court(15), ASPECT)[0]) > 0.6
-    frames, samples = court(45)
-    got = tracking.follow_boxes([(t, p if t < 1 else [], b) for t, p, b in frames], samples, ASPECT)
+    assert middle(posed_boxes(*court(15))[0]) > 0.6
+    frames, samples = court(60)
+    got = posed_boxes([(t, p if t < 1 else [], b) for t, p, b in frames], samples)
     assert got[10] is not None and got[-1] is None
 
 
@@ -146,24 +152,23 @@ def rebound(ball_for=("shooter",), still=False):
 
 
 def test_the_ball_holder_beats_a_higher_reaching_rebounder():
-    got = tracking.follow_boxes(*rebound(ball_for=("shooter", "rebounder")), ASPECT)
+    got = posed_boxes(*rebound(ball_for=("shooter", "rebounder")))
     assert all(middle(b) < 0.5 for b in got)
 
 
 @pytest.mark.parametrize("options", [{"ball_for": ()}, {"ball_for": ("rebounder",)}, {"still": True}])
 def test_weak_ball_evidence_leaves_size_and_arms_to_decide(options):
-    assert all(middle(b) > 0.5 for b in tracking.follow_boxes(*rebound(**options), ASPECT))
+    assert all(middle(b) > 0.5 for b in posed_boxes(*rebound(**options)))
 
 
-def test_a_tap_still_wins_over_the_ball(monkeypatch):
-    seen = {}
-    monkeypatch.setattr(pose, "_require_models", lambda: None)
-    monkeypatch.setattr(pose, "_follow_tap", lambda *a: seen.update(tap=a[3]) or ([(0.0, None)], 1.0))
-    monkeypatch.setattr(pose, "_scout", lambda task: pytest.fail("looked for a shooter despite the tap"))
-    monkeypatch.setattr(pose.cv2, "VideoCapture", lambda path: type(
-        "C", (), {"isOpened": lambda s: True, "get": lambda s, k: 30.0, "release": lambda s: None})())
-    pose.extract_pose("x.mp4", lock=(0.7, 0.5, 0.0))
-    assert seen["tap"] == (0.7, 0.5, 0.0)
+def test_a_tap_still_wins_over_the_ball():
+    frames, samples = rebound(ball_for=("shooter",))
+    colour = lambda b: np.eye(128)[[int(middle(b) > 0.5), 64 + int(middle(b) > 0.5)]].sum(0)
+    rows = [(i, t, people, balls, [colour(b) for b, _ in people]) for i, (t, people, balls) in enumerate(frames)]
+    got = pose._plan(rows, samples, [t for t, _, _ in frames], ASPECT, (0.75, 0.5, 0.0))["boxes"]
+    assert all(middle(b) > 0.5 for b in got)
+    assert pose._plan(rows, samples, [t for t, _, _ in frames], ASPECT, (0.5, 0.05, 0.0)) is None  # nobody there
+
 
 
 def test_browser_detection_rules():

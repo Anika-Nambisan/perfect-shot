@@ -26,4 +26,4 @@ export function toBox(x, y, boxWidth, boxHeight, pictureWidth, pictureHeight, { 
 }
 
 // The "lock" form field sent to /api/analyze.
-export const lockValue = ({ x, y, t }) => [x, y, t].map((v) => Number(v.toFixed(4))).join(",");
+export const lockValue = ({ x, y, t, box = [] }) => [x, y, t, ...box].map((v) => Number(v.toFixed(4))).join(",");

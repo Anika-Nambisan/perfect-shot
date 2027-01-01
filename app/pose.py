@@ -24,7 +24,7 @@ from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision
 
 from . import detect as objects
-from . import tracking
+from . import tracking, trajectory
 
 MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "pose_landmarker_full.task"
 MAX_SIDE = 960
@@ -44,6 +44,9 @@ EURO_MAX_GAP_S = 0.25      # start afresh after a longer gap
 TAP_ZOOMS = (0.18, 0.3, 1.0)  # half-height of the looks around a tap, in frame heights
 TAP_ROOM = 1.6             # extra space around a tapped (usually small) player
 MAX_SECONDS = 600.0
+TAP_WAIT_S = 1.0           # the tapped player must be detected this close to the tap
+HIP_JUMP = 0.6             # box heights the hips cannot move between frames: another body
+HIP_GAP_S = 0.4            # after this long without them, hips may be anywhere in the box
 
 
 @dataclass
@@ -243,9 +246,9 @@ def _pose_in(frame: np.ndarray, box, landmarker):
 
 
 def _scout(task: dict) -> dict:
-    """This worker's share of the frames: people and balls in each, and everyone posed in every step-th."""
+    """This worker's share of the keyframes: people, their colours and balls, and (unless tapped) their poses."""
     step, part, parts = task["step"], task["part"], task["parts"]
-    mine = lambda i: (i // step) % parts == part
+    mine = lambda i: i % step == 0 and (i // step) % parts == part
     found, samples, times, aspect = [], [], [], 1.0
     with _model(1, False) as model, _detector() as detector:
         for i, (t, frame) in enumerate(read_frames(task["path"], task["start"], task["end"], None, mine)):
@@ -254,8 +257,8 @@ def _scout(task: dict) -> dict:
                 continue
             aspect = frame.shape[1] / frame.shape[0]
             people, balls = objects.detect(detector, frame)
-            found.append((i, t, people, balls))
-            if i % step:
+            found.append((i, t, people, balls, [trajectory.look(frame, box) for box, _ in people]))
+            if task["tapped"]:
                 continue
             area = lambda p: -(p[0][2] - p[0][0]) * (p[0][3] - p[0][1]) * p[1]
             boxes = [box for box, _ in sorted(people, key=area)]
@@ -314,6 +317,7 @@ def _follow(task: dict, progress=None) -> list:
     needed = lambda i: i >= begin and (last is None or i < last)
     out = []
     main = _Tracker()
+    hip, hip_at = None, 0.0
     frames = read_frames(task["path"], task["start"], task["end"], None, needed)
     try:
         with _model(1, False) as spare:
@@ -329,6 +333,14 @@ def _follow(task: dict, progress=None) -> list:
                     found = poses[0] if poses and _inside(poses[0], box) else None
                     if found is None:
                         found = _pose_in(frame, box, spare.landmarker)
+                if found is not None:
+                    now = found[1][list(tracking.HIPS)].mean(0)
+                    aspect = frame.shape[1] / frame.shape[0]
+                    if hip is not None and t - hip_at <= HIP_GAP_S \
+                            and tracking.distance(now, hip, aspect) > HIP_JUMP * (box[3] - box[1]):
+                        found = None
+                    else:
+                        hip, hip_at = now, t
                 if i >= first:
                     out.append((t, found))
                     if progress and len(out) % 15 == 0:
@@ -469,9 +481,30 @@ def _run(function, tasks: list, done=lambda result: None) -> list:
     return results
 
 
-def _plan(found: list, samples: list, times: list, aspect: float) -> dict:
-    """The box to pose in each frame, and a steady crop around it."""
-    boxes = tracking.follow_boxes(found, samples, aspect)
+def _plan(found: list, samples: list, times: list, aspect: float, tap=None) -> dict | None:
+    """The box to pose in each frame and a steady crop around it; None if nobody was detected under the tap.
+
+    found: [(frame index, t, people, balls, looks)] per keyframe; samples index frames the same way.
+    """
+    indices = [row[0] for row in found]
+    keys = [(t, [box for box, _ in people], looks) for _, t, people, _, looks in found]
+    if tap is not None:
+        near = sorted((k for k in range(len(keys)) if abs(keys[k][0] - tap[2]) <= TAP_WAIT_S),
+                      key=lambda k: abs(keys[k][0] - tap[2]))
+        seeds = ((k, trajectory.under_tap(keys[k][1], tap)) for k in near)
+        start, chosen = next(((k, c) for k, c in seeds if c >= 0), (None, None))
+        if start is None:
+            return None
+        got = trajectory.follow(keys, start, chosen, aspect)
+    else:
+        position = {i: k for k, i in enumerate(indices)}
+        got = trajectory.choose([(t, people, balls) for _, t, people, balls, _ in found], keys,
+                                [(position[i], t, people) for i, t, people in samples], aspect)
+        if not got:
+            return {"boxes": [None] * len(times), "windows": [None] * len(times)}
+    others = [t for k, (t, boxes, _) in enumerate(keys) if got and any(  # a box apart from theirs is someone else
+        tracking.iou(box, got.get(k, got[min(got, key=lambda j: abs(keys[j][0] - t))])) < 0.3 for box in boxes)]
+    boxes = trajectory.between(got, indices, times, others)
     steady = tracking.windows([(box,) if box else None for box in boxes], times, aspect)
     return {"boxes": tracking.around(boxes), "windows": steady}
 
@@ -521,24 +554,24 @@ def extract_pose(path, start=None, end=None, slowmo: float = 1.0, progress=None,
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     seconds = cap.get(cv2.CAP_PROP_FRAME_COUNT) / fps
     cap.release()
-    if lock is not None:
-        frames, aspect = _follow_tap(path, start, end, lock, hand, progress)
-        return _sequence(frames, aspect, slowmo)
     if end is not None:
         seconds = min(seconds, end)
     rate = min(fps, MAX_FPS)
     parts = workers() if (seconds - (start or 0.0)) * rate >= MIN_PARALLEL_FRAMES else 1
-    common = {"path": str(path), "start": start, "end": end, "hand": hand}
+    common = {"path": str(path), "start": start, "end": end, "hand": hand, "tapped": lock is not None}
 
-    step = max(round(rate / SCOUT_FPS), 1)
+    step = max(round(rate / SCOUT_FPS), 1)  # a detector keyframe: every 5th frame at 15 FPS
     scouted = _run(_scout, [{**common, "step": step, "part": k, "parts": parts} for k in range(parts)])
     times = scouted[0]["times"]
     if not times:
         raise ValueError("No frames found in the selected time range.")
     aspect = scouted[0]["aspect"]
-    found = [row[1:] for row in sorted((row for r in scouted for row in r["found"]), key=lambda row: row[0])]
+    found = sorted((row for r in scouted for row in r["found"]), key=lambda row: row[0])
     samples = sorted((s for r in scouted for s in r["samples"]), key=lambda s: s[0])
-    plan = _plan(found, samples, times, aspect)
+    plan = _plan(found, samples, times, aspect, lock)
+    if plan is None:  # too small for the detector: find them with the pose model around the tap instead
+        frames, aspect = _follow_tap(path, start, end, lock[:3], hand, progress)
+        return _sequence(frames, aspect, slowmo)
     counted = [0]
 
     def report(chunk):

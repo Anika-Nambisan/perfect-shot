@@ -146,53 +146,19 @@ def box_tracks(frames: list, aspect: float) -> list[dict]:
     return tracks
 
 
-def _rank(track: dict, seen: list, looks: int, frames: list, aspect: float) -> tuple:
-    """How much a box track looks like the shooter's. seen: [(t, Person)] posed inside it.
+def rank(track: dict, seen: list, looks: int, frames: list, aspect: float) -> tuple:
+    """How much one person's sightings look like the shooter's. track: {frame index: (box, score)};
+    seen: [(t, Person)] posed inside it.
 
-    Taking the ball up decides. Otherwise size, raised up to five times by arms going above the head and
-    three times by having a ball; a box that the sparse look (looks times) rarely found a body in, or that
-    barely lasts, counts for little.
+    Taking the ball up decides. Otherwise screen presence over the whole clip (the camera follows the
+    shooter), raised up to five times by arms going above the head and three times by having a ball; one
+    that the sparse look (looks times) rarely found a body in counts for little.
     """
-    area = float(np.median([(b[2] - b[0]) * (b[3] - b[1]) * score for b, score in track.values()]))
+    area = sum((b[2] - b[0]) * (b[3] - b[1]) * score for b, score in track.values())
     holds = sum(ball_box([box], frames[i][2], aspect) == 0 for i, (box, _) in track.items())
     weight = area * (1 + 2 * min(len(raises(seen)), 2)) * (3 if holds >= CLAIM_FRAMES else 1)
     weight *= max(len(seen) / max(looks, 1), 0.05)
-    if frames[max(track)][0] - frames[min(track)][0] < MIN_TRACK_S:
-        weight *= 0.1
     return ball_raises(seen, aspect), weight
-
-
-def follow_boxes(frames: list, samples: list, aspect: float) -> list:
-    """The shooter's person box in every frame, or None where nobody is to be posed.
-
-    frames: [(t, people [(box, score)], balls [(x, y)])]. samples: [(frame index, t, [Person])], the
-    sparse look. Boxes are linked into tracks, each ranked over its whole life; every frame takes the
-    best track in view, coasting over its short misses. So a shooter is chosen before their first shot,
-    and rebounders and bystanders are ignored while the shooter is in view.
-    """
-    tracks = box_tracks(frames, aspect)
-    seen: list[list] = [[] for _ in tracks]
-    for i, t, people in samples:
-        for person_ in people:
-            inside = [(iou(person_.box, track[i][0]), k) for k, track in enumerate(tracks)
-                      if i in track and track[i][0][0] <= person_.hip[0] <= track[i][0][2]
-                      and track[i][0][1] <= person_.hip[1] <= track[i][0][3]]
-            if inside:
-                seen[max(inside)[1]].append((t, person_))
-    ranks = [_rank(track, seen[k], sum(min(track) <= i <= max(track) for i, _, _ in samples), frames, aspect)
-             for k, track in enumerate(tracks)]
-    out: list = [None] * len(frames)
-    best: list = [None] * len(frames)
-    for track, rank in zip(tracks, ranks):
-        box = None
-        for i in range(min(track), len(frames)):
-            if i in track:
-                box, seen_at = track[i][0], frames[i][0]
-            elif frames[i][0] - seen_at > COAST_S:
-                break
-            if best[i] is None or rank > best[i]:
-                out[i], best[i] = box, rank
-    return out
 
 
 def around(boxes: list) -> list:

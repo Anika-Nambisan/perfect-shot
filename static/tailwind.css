@@ -93,6 +93,10 @@ html { background: var(--color-canvas); color-scheme: dark; }
     animation: pop 350ms var(--ease-spring) both;
   }
   .lock-ring.hidden { display: none; }
+
+  /* Tap your shooter: a numbered box over each person in the preview frame. */
+  .person-box { @apply pointer-events-auto absolute rounded-md border-2 border-[#FF4D00]; box-shadow: 0 0 0 1px var(--color-canvas); }
+  .person-box span { @apply absolute bottom-full left-1/2 flex size-5 -translate-x-1/2 items-center justify-center rounded-full bg-[#FF4D00] text-xs font-bold text-black; }
   .model-pill { @apply self-start rounded-full bg-charcoal px-4 py-2 text-[13px] font-semibold text-cloud tabular-nums; }
   .model-pill.hidden { display: none; }
 

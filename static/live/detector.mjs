@@ -6,6 +6,9 @@ const MIN_RELEASE_ELBOW = 130, MIN_VISIBILITY = 0.5;
 // A shot is driven by the legs (see app/events.py).
 const MIN_HIP_RISE = 0.15, MIN_KNEE_EXTENSION = 30, FOLLOW_S = 0.3;
 const NO_DRIVE = "No leg drive: looks like a catch or a practice motion";
+const MAX_SET_ELBOW = 115; // deg: the gather before release, as app/events.py
+const CHEST = -0.5;        // torso lengths from the shoulder down to where the gather may be
+const NO_SET = "No set point: the arm went up without gathering the ball, like a contest or a reach";
 const SIGMA_S = 0.04, MAX_GAP_S = 0.25, BUFFER_S = 6;
 const CONFIRM_S = 0.45; // wait this long after the fastest frame, so the release is final
 // The follow-through hold is measured on the server over at most HOLD_S after release (app/metrics.py), so a
@@ -126,6 +129,14 @@ const median = (values) => {
   const sorted = [...values].sort((a, b) => a - b), at = (sorted.length - 1) / 2;
   return (sorted[Math.floor(at)] + sorted[Math.ceil(at)]) / 2;
 };
+
+// True if the hand came to a set point on the way up: at chest height or above, elbow still bent.
+function gathered({ valid, overShoulder, elbow }, dip, release) {
+  for (let i = Math.max(dip - 4, 0); i <= release; i++) {
+    if (valid[i] && overShoulder[i] >= CHEST && elbow[i] <= MAX_SET_ELBOW) return true;
+  }
+  return false;
+}
 
 function legDrive({ t, valid, knee, hipY, shoulderY }, dip, release) {
   const after = range(dip, t.length - 1).filter((i) => valid[i] && t[i] <= t[release] + FOLLOW_S);
@@ -259,6 +270,10 @@ export class RepDetector {
         return { status: "rejected", reason: NO_DRIVE, quiet: true, tRelease: t[release] };
       }
       if (!problem && stillHolding(sig, release, now)) continue;
+      if (!problem && !gathered(sig, dip, release)) {
+        this.ignored = t[release];
+        return { status: "rejected", reason: NO_SET, quiet: true, tRelease: t[release] };
+      }
       this.lastRelease = t[release];
       if (problem) return { status: "rejected", reason: problem, tRelease: t[release] };
 

@@ -76,16 +76,17 @@ def source_key(source: str, options: dict) -> str:
 
 
 def parse_lock(text: str) -> tuple[float, float, float] | None:
-    """The tapped person as "x,y,t": x and y as shares of the picture, t in seconds."""
+    """The tapped person as "x,y,t", optionally with their box ",x0,y0,x1,y1"; shares of the picture, t in s."""
     if not text.strip():
         return None
     try:
-        x, y, t = (float(part) for part in text.split(","))
+        values = tuple(float(part) for part in text.split(","))
+        x, y, t = values[:3]
     except ValueError:
         raise HTTPException(422, "Bad tap position")
-    if not (0 <= x <= 1 and 0 <= y <= 1 and 0 <= t < 86400):
+    if len(values) not in (3, 7) or not all(0 <= v <= 1 for v in (x, y, *values[3:])) or not 0 <= t < 86400:
         raise HTTPException(422, "Bad tap position")
-    return x, y, t
+    return values
 
 
 def run_job(job_id: str, source: str, options: dict) -> None:
@@ -180,6 +181,50 @@ def analyze(file: UploadFile | None = File(None), youtube_url: str = Form(""), s
                "personal": my.parse(personal)}
     worker.submit(run_job, job_id, source, options)
     return {"job_id": job_id}
+
+
+def run_preview(job_id: str, url: str, start: float | None, end: float | None) -> None:
+    """Fetch the clip so that the page can show it for tapping; the analysis then finds it in the cache."""
+    job = jobs[job_id]
+    folder = job["dir"]
+    try:
+        stage = lambda text: job.update(status="running", stage=text)
+        stage("Starting")
+        video = ingest.download_youtube(url, folder, start, end, stage)
+        ingest.normalize(video, folder, None, None).replace(folder / "preview.mp4")
+        job.update(preview_url=f"/api/jobs/{job_id}/preview", status="done")
+    except Exception as error:  # surfaced to the user, as in run_job
+        message = re.sub(r"\x1b\[[0-9;]*m", "", str(error))
+        job.update(status="error", error=message[:300] or type(error).__name__)
+    finally:
+        for file in folder.iterdir():
+            if file.name != "preview.mp4":
+                file.unlink(missing_ok=True)
+
+
+@app.post("/api/preview")
+def preview(youtube_url: str = Form(""), start: str = Form(""), end: str = Form("")):
+    url = youtube_url.strip()
+    if not YOUTUBE_ENABLED:
+        raise HTTPException(403, "YouTube import is turned off on this server")
+    if not ingest.is_youtube_url(url):
+        raise HTTPException(422, "That is not a YouTube URL")
+    try:
+        window = ingest.parse_time(start), ingest.parse_time(end)
+        ingest.section_of(*window)
+    except ValueError as error:
+        raise HTTPException(422, str(error))
+    job_id, _ = new_job()
+    worker.submit(run_preview, job_id, url, *window)
+    return {"job_id": job_id}
+
+
+@app.get("/api/jobs/{job_id}/preview")
+def job_preview(job_id: str):
+    path = jobs[job_id]["dir"] / "preview.mp4" if job_id in jobs else None
+    if not path or not path.exists():
+        raise HTTPException(404, "No preview")
+    return FileResponse(path, media_type="video/mp4")
 
 
 @app.get("/api/jobs/{job_id}")

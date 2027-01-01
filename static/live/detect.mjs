@@ -136,7 +136,7 @@ export class Boxes {
 }
 
 // Blanks all of the picture but the boxes, cut to their common bounds. Returns those bounds.
-function paint(canvas, source, width, height, boxes) {
+export function paint(canvas, source, width, height, boxes) {
   const bounds = [Math.min(...boxes.map((b) => b[0])), Math.min(...boxes.map((b) => b[1])),
     Math.max(...boxes.map((b) => b[2])), Math.max(...boxes.map((b) => b[3]))];
   canvas.width = Math.max(Math.round((bounds[2] - bounds[0]) * width), 16);

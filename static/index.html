@@ -54,18 +54,20 @@
   <form id="form" class="card reveal flex flex-col gap-4">
     <label class="label" for="file">Video from your phone</label>
     <input id="file" name="file" type="file" accept="video/*" class="field file:mr-3 file:rounded-full file:border file:border-solid file:border-court file:bg-raised file:px-4 file:py-1 file:font-semibold file:text-court">
+    <div id="youtube" class="flex flex-col gap-2">
+      <label class="label" for="url">Or a YouTube link</label>
+      <input id="url" name="youtube_url" type="url" inputmode="url" placeholder="https://youtu.be/…" class="field">
+    </div>
     <div id="lockpanel" class="hidden flex-col gap-2">
       <p id="lockhint" class="text-sm text-slate" role="status"></p>
       <div id="previewbox" class="relative overflow-hidden rounded-2xl bg-canvas">
         <video id="preview" class="block max-h-[60vh] w-full touch-manipulation object-contain" muted playsinline preload="auto"></video>
+        <div id="people" class="pointer-events-none absolute inset-0"></div>
         <div id="lockring" class="lock-ring hidden"></div>
       </div>
-      <input id="previewscrub" type="range" min="0" max="0" step="0.01" value="0" class="min-h-11 w-full accent-court" aria-label="Preview position">
+      <label class="label" for="previewscrub">Seek frame</label>
+      <input id="previewscrub" type="range" min="0" max="0" step="0.01" value="0" class="min-h-11 w-full accent-court">
       <button id="lockclear" type="button" class="secondary hidden">Clear player lock</button>
-    </div>
-    <div id="youtube" class="flex flex-col gap-2">
-      <label class="label" for="url">Or a YouTube link</label>
-      <input id="url" name="youtube_url" type="url" inputmode="url" placeholder="https://youtu.be/…" class="field">
     </div>
     <div class="flex flex-col gap-1.5">
       <h3 class="label">Form targets</h3>

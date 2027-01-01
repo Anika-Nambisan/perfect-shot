@@ -19,6 +19,11 @@ MIN_HIP_RISE = 0.15         # torso heights the hips climb in the picture from t
 MIN_KNEE_EXTENSION = 30.0   # deg
 FOLLOW_S = 0.3              # the legs may still be driving this long after release
 NO_DRIVE = "No leg drive: looks like a catch or a practice motion"
+# Between the dip and the release the ball is gathered: a bent elbow with the hand at chest height or above.
+# A defender who jumps with arms straight up to contest never does this.
+MAX_SET_ELBOW = 115.0       # deg
+CHEST = -0.5                # torso lengths from the shoulder down to where the gather may be
+NO_SET = "No set point: the arm went up without gathering the ball, like a contest or a reach"
 HANDS = ("right", "left")
 # Telling the shooting hand from the guide hand (see pick_hand).
 HAND_AROUND_S = 0.35        # the window around release that wrist height and elbow speed peak in
@@ -150,6 +155,13 @@ def _release(t: np.ndarray, sig: dict, above: np.ndarray, first: int, last: int)
     return (int(fastest), release) if elbow[release] >= MIN_RELEASE_ELBOW else None
 
 
+def gathered(seq: PoseSequence, sig: dict, dip: int, release: int) -> bool:
+    """True if the hand came to a set point on the way up: at chest height or above, elbow still bent."""
+    up_to = np.arange(len(seq.t))
+    near = (up_to >= dip - 4) & (up_to <= release) & seq.valid  # one-motion shooters set as they dip
+    return bool(np.any(near & (sig["over_shoulder"] >= CHEST) & (sig["elbow"] <= MAX_SET_ELBOW)))
+
+
 def detect_reps(seq: PoseSequence, hand: str = "right") -> tuple[list[Rep], list[Rejected]]:
     """Expects a smoothed sequence (see detect).
 
@@ -192,6 +204,9 @@ def detect_reps(seq: PoseSequence, hand: str = "right") -> tuple[list[Rep], list
         if dip and not problem and not leg_drive(seq, sig, dip, release):
             # no cooldown: a shot often follows a catch straight away
             rejected.append(Rejected(float(t[release]), NO_DRIVE))
+            continue
+        if dip and not problem and not gathered(seq, sig, dip, release):
+            rejected.append(Rejected(float(t[release]), NO_SET))
             continue
         last_release = t[release]
         if dip == 0:

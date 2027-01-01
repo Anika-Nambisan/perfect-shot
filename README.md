@@ -30,7 +30,7 @@ curl -L -o models/efficientdet_lite0.tflite https://storage.googleapis.com/media
 The model trains itself on first use, which takes about a minute.
 
 In Slump-Buster mode, a video file is analysed in the browser and never uploaded, unless the browser cannot read it.
-Tap yourself in the preview if other people are in view, and mark each shot **Make**, **Miss** or
+In Slump-Buster, tap your numbered box in the preview (use **Seek frame** to find a clear moment) if other people are in view, and mark each shot **Make**, **Miss** or
 **Skip** at the bottom of the results. Each label retrains the model in the background.
 
 ## Use it on your phone (live Rep-Counter)

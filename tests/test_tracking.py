@@ -30,7 +30,10 @@ def scene(seconds=4.0, fps=5.0, caught=False):
 
 
 def test_follows_the_shooter_over_bystanders():
-    got = tracking.follow_boxes(*scene(), ASPECT)
+    frames, samples = scene()
+    colours = [np.eye(128)[[k, 64 + k]].sum(0) for k in range(3)]  # three different outfits
+    rows = [(i, t, people, balls, colours) for i, (t, people, balls) in enumerate(frames)]
+    got = pose._plan(rows, samples, [t for t, _, _ in frames], ASPECT)["boxes"]
     assert len(got) == 20 and all(box[0] < 0.4 for box in got)  # also before the first raise
 
 

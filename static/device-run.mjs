@@ -1,12 +1,14 @@
 // Runs the browser side of on-device analysis: decodes the chosen file frame by frame, finds the poses,
 // and sends only each shot's landmarks to the server to be scored. The video itself never leaves the device.
 import { buildResult, findShots, parseTime, sampleTimes, shotPayload, videoAngle } from "./device.mjs";
-import { Eyes } from "./live/detect.mjs";
+import { Eyes, fromBounds, grow, paint, toDetections } from "./live/detect.mjs";
 import { createLandmarkers } from "./live/pose.mjs";
 import { ShooterLock } from "./live/tracker.mjs";
+import { look, plan } from "./live/trajectory.mjs";
 
 const MAX_SIDE = 960;                       // as app/pose.py
 const LOAD_S = 20, SEEK_S = 10, MODEL_S = 90, SCORE_S = 180;
+const KEYFRAME = 5;                        // the tapped player is looked for by the detector this often
 const CHECK_S = 1, CROWD_HOLD_S = 3;        // when to look past the locked shooter, as the live screen
 const HASH_LIMIT = 500 * 1024 * 1024;
 
@@ -86,6 +88,37 @@ async function track(file, { hand, start, end, lock, signal, onProgress }) {
     const ctx = canvas.getContext("2d");
     const base = clock;
     const samples = [];
+    // A tapped player: find them in keyframes first, then pose only their box in every frame.
+    let boxes = null;
+    if (lock) {
+      const keys = [];
+      for (let i = 0; i < times.length; i += KEYFRAME) {
+        await seek(video, times[i] + 0.001, signal);
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const people = toDetections(landmarkers.detector.detect(canvas), canvas.width, canvas.height).people;
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        keys.push({ i, t: times[i], boxes: people.map((p) => p.box), looks: people.map((p) => look(pixels, p.box)) });
+        onProgress(0.2 * i / times.length);
+      }
+      boxes = plan(keys, times, canvas.width / canvas.height, lock);
+    }
+    if (boxes) {
+      const masked = document.createElement("canvas");
+      for (const [i, t] of times.entries()) {
+        let poses = [];
+        if (boxes[i]) {
+          await seek(video, t + 0.001, signal);
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          clock = Math.max(base + Math.round(t * 1000), clock + 1);
+          const posed = [grow(boxes[i])];
+          const bounds = paint(masked, canvas, canvas.width, canvas.height, posed);
+          poses = fromBounds(landmarkers.solo.detectForVideo(masked, clock), bounds, posed).slice(0, 1);
+        }
+        samples.push({ t, poses });
+        onProgress(0.2 + 0.8 * samples.length / times.length);
+      }
+      return { samples, tracked: true, aspect: canvas.width / canvas.height, duration: video.duration };
+    }
     // Who is locked, so that once someone is, only their box is posed (with a look around every so often).
     const eyes = new Eyes(landmarkers);
     const shooter = new ShooterLock(hand, canvas.width / canvas.height);
@@ -162,9 +195,9 @@ async function send(url, body, signal) {
 export async function analyseOnDevice(file, { hand, angle, start, end, slowmo, lock, personal, signal, onStep }) {
   const from = parseTime(start) ?? 0, to = parseTime(end);
   onStep(0, "Opening the video on this device…");
-  let samples, aspect, duration, shots;
+  let samples, tracked, aspect, duration, shots;
   try {
-    ({ samples, aspect, duration } = await track(file, {
+    ({ samples, tracked, aspect, duration } = await track(file, {
       hand, start: from, end: to, lock, signal,
       onProgress: (share) => onStep(1, `Tracking 3D pose ${Math.round(share * 100)}%`),
     }));
@@ -174,7 +207,7 @@ export async function analyseOnDevice(file, { hand, angle, start, end, slowmo, l
     if (!(error instanceof DeviceError) || /model|Reading a frame/.test(error.message)) discard();
     throw error instanceof DeviceError ? error : new DeviceError(error.message);
   }
-  try { shots = findShots(samples, { hand, aspect, start: from, slowmo, lock }); }
+  try { shots = findShots(samples, { hand, aspect, start: from, slowmo, lock, tracked }); }
   catch (error) { throw new DeviceError(error.message); } // e.g. the tapped player is too small to see here
   onStep(2, "Scoring form…");
   const model = await send("/api/warmup", null, signal);

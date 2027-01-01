@@ -6,6 +6,8 @@ import { ANGLE_NAMES, personalShots, remember, sync, targetsNote } from "./perso
 import { missNote, modelLine, trainedOn } from "./wording.mjs";
 import { createReplay } from "./replay.mjs";
 import { lockValue, toBox, toNormalised } from "./tap.mjs";
+import { createPicker } from "./picker.mjs";
+import { parseTime } from "./device.mjs";
 
 const $ = (id) => document.getElementById(id);
 let result = null;
@@ -35,15 +37,30 @@ async function refreshModel() {
 // ---- tap-to-lock ---------------------------------------------------------------------------------
 const preview = $("preview");
 const box = () => [preview.clientWidth, preview.clientHeight, preview.videoWidth, preview.videoHeight];
+let previewFrom = 0; // where in the source video the preview starts: a YouTube preview is only the chosen window
+let previewRun = 0;  // bumped whenever the preview's source changes
+
+const picker = createPicker({
+  video: preview, layer: $("people"),
+  onPick: (spot) => {
+    setLock({ ...spot, t: spot.t + previewFrom });
+    if (!analysis) $("form").requestSubmit();
+  },
+  onPeople: (count) => {
+    if (lock) return;
+    $("lockhint").textContent = count === null ? "Scrub to a clear moment and tap the shooter."
+      : count ? "Tap your shooter to lock tracking." : "Nobody here yet. Seek to where your shooter appears.";
+  },
+});
 
 function paintLock() {
-  const shown = lock && Math.abs(preview.currentTime - lock.t) < 0.25;
+  const shown = lock && Math.abs(preview.currentTime + previewFrom - lock.t) < 0.25;
   const spot = shown && toBox(lock.x, lock.y, ...box());
   $("lockring").classList.toggle("hidden", !spot);
   if (spot) Object.assign($("lockring").style, { left: `${spot.left}px`, top: `${spot.top}px` });
   $("lockclear").classList.toggle("hidden", !lock);
   $("lockhint").textContent = lock ? `Player locked at ${lock.t.toFixed(1)}s. Tap again to change.`
-    : "Others in the shot? Scrub to a clear moment and tap the shooter.";
+    : "Tap your shooter to lock tracking.";
 }
 
 function setLock(next) {
@@ -62,21 +79,61 @@ function cancelAnalysis() {
   $("go").disabled = false;
 }
 
-$("file").addEventListener("change", () => {
-  cancelAnalysis();
-  const file = $("file").files[0];
-  if (preview.src) URL.revokeObjectURL(preview.src);
-  if (file) preview.src = URL.createObjectURL(file);
+// Show a video to pick the shooter on; null takes the preview away.
+function showPreview(src, from = 0) {
+  picker.clear();
+  previewRun++;
+  previewFrom = from;
+  if (preview.src.startsWith("blob:")) URL.revokeObjectURL(preview.src);
+  if (src) preview.src = src;
   else preview.removeAttribute("src");
   preview.load();
   $("previewscrub").value = 0;
-  $("lockpanel").classList.toggle("hidden", !file);
-  $("lockpanel").classList.toggle("flex", Boolean(file));
+  $("lockpanel").classList.toggle("hidden", !src);
+  $("lockpanel").classList.toggle("flex", Boolean(src));
   setLock(null);
+}
+
+$("file").addEventListener("change", () => {
+  cancelAnalysis();
+  const file = $("file").files[0];
+  showPreview(file ? URL.createObjectURL(file) : null);
 });
+
+// A YouTube link: fetch the clip first, so that the shooter can be tapped before it is analyzed.
+async function previewYouTube() {
+  if ($("file").files[0]) return;
+  showPreview(null);
+  const url = $("url").value.trim();
+  if (!/^https?:\/\/\S*youtu/.test(url)) return;
+  const mine = previewRun;
+  const fields = new FormData($("form"));
+  const body = new FormData();
+  for (const key of ["youtube_url", "start", "end"]) body.set(key, fields.get(key).trim());
+  try {
+    const job = await request("/api/preview", { method: "POST", body });
+    $("status").textContent = "Fetching the clip so you can tap your shooter…";
+    for (;;) {
+      await pause(500);
+      const state = await request(`/api/jobs/${job.job_id}`);
+      if (mine !== previewRun) return;
+      if (state.status === "error") throw new Error(state.error);
+      if (state.status === "done") {
+        $("status").textContent = "";
+        showPreview(state.preview_url, parseTime(body.get("start")) ?? 0);
+        return;
+      }
+    }
+  } catch (error) {
+    if (mine === previewRun) $("status").textContent = `No preview: ${error.message}`;
+  }
+}
+for (const field of [$("url"), $("form").elements.start, $("form").elements.end]) {
+  field.addEventListener("change", previewYouTube);
+}
 preview.addEventListener("loadedmetadata", () => {
   $("previewscrub").max = Number.isFinite(preview.duration) ? preview.duration : 0;
-  preview.currentTime = 0.001; // iPhones show a blank box until the first seek
+  picker.start($("previewscrub")); // seeks, which iPhones need before they show anything
 });
 preview.addEventListener("error", () => {
   if (preview.getAttribute("src")) $("lockhint").textContent = "This video can't be previewed here. You can still analyze it.";
@@ -85,9 +142,12 @@ preview.addEventListener("seeked", paintLock);
 preview.addEventListener("pointerup", (event) => {
   const rect = preview.getBoundingClientRect();
   const point = toNormalised(event.clientX - rect.left, event.clientY - rect.top, ...box());
-  if (point) setLock({ ...point, t: preview.currentTime });
+  if (point) setLock({ ...point, t: preview.currentTime + previewFrom });
 });
-$("previewscrub").addEventListener("input", () => { preview.currentTime = Number($("previewscrub").value); });
+$("previewscrub").addEventListener("input", () => {
+  picker.stopSearching();
+  preview.currentTime = Number($("previewscrub").value);
+});
 $("lockclear").addEventListener("click", () => setLock(null));
 new ResizeObserver(paintLock).observe(preview);
 
@@ -408,7 +468,7 @@ $("form").addEventListener("submit", async (event) => {
     return;
   }
   const fields = {
-    hand: "auto", angle: "auto", lock: file ? lock : null, personal: personalShots(),
+    hand: "auto", angle: "auto", lock, personal: personalShots(),
     start: body.get("start").trim(), end: body.get("end").trim(), slowmo: Number(body.get("slowmo")),
   };
   body.set("hand", fields.hand);

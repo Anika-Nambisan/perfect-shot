@@ -33,14 +33,15 @@ export function sampleTimes(duration, start, end) {
 
 // samples: [{t: video seconds, poses: [{landmarks, worldLandmarks}]}]. lock: the tap {x, y, t} or null.
 // Returns the finished shots (RepDetector events, in real seconds from start), and the shooter's skeleton per sample.
-export function findShots(samples, { hand, aspect, start = 0, slowmo = 1, lock = null }) {
+export function findShots(samples, { hand, aspect, start = 0, slowmo = 1, lock = null, tracked = false }) {
   const real = (t) => (t - start) / slowmo;
   const events = [];
   const keep = (event) => event && events.push(event);
   const lockOn = new ShooterLock(hand, aspect);
   let chosen;
   if (lock) {
-    chosen = followTap(samples, lock, lockOn);
+    // tracked: each sample already holds only the tapped player (live/trajectory.mjs)
+    chosen = tracked ? samples.map((s) => s.poses[0]) : followTap(samples, lock, lockOn);
     const detector = new RepDetector(hand);
     const filter = new OneEuro();
     samples.forEach((s, i) => keep(detector.push(filter.push(toFrame(chosen[i], real(s.t))))));
